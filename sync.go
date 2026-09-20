@@ -29,6 +29,7 @@ import (
 	"log"
 	"os"
 	"runtime/debug"
+	"strconv"
 
 	tmdb "github.com/tendermint/tm-db"
 )
@@ -145,12 +146,41 @@ func main() {
 	// initialization is done; clear write height
 	hldb.ClearWriteHeight()
 
-	// get blocks over some sort of transport, inject to mantlemint
-	blockFeed := blockFeeder.NewAggregateBlockFeed(
-		mm.GetCurrentHeight(),
-		mantlemintConfig.RPCEndpoints,
-		mantlemintConfig.WSEndpoints,
-	)
+	// get blocks over some sort of transport, inject to mantlemint.
+	// BLOCK_DIR replays blocks downloaded ahead of time instead of joining a
+	// network this binary's consensus stack can no longer talk to.
+	type selectableFeed interface {
+		Subscribe(rpcIndex int) (chan *blockFeeder.BlockResult, error)
+		IsSynced() bool
+		Close() error
+	}
+
+	var blockFeed selectableFeed
+	if blockDir := os.Getenv("BLOCK_DIR"); blockDir != "" {
+		from := mm.GetCurrentHeight() + 1
+		to := from
+		if raw := os.Getenv("BLOCK_TO"); raw != "" {
+			parsed, parseErr := strconv.ParseInt(raw, 10, 64)
+			if parseErr != nil {
+				panic(fmt.Errorf("BLOCK_TO must be a number, got %q: %w", raw, parseErr))
+			}
+			to = parsed
+		}
+
+		fileFeed, feedErr := blockFeeder.NewFileSubscription(blockDir, from, to)
+		if feedErr != nil {
+			panic(feedErr)
+		}
+
+		log.Printf("[sync] replaying blocks %d..%d from %s", from, to, blockDir)
+		blockFeed = fileFeed
+	} else {
+		blockFeed = blockFeeder.NewAggregateBlockFeed(
+			mm.GetCurrentHeight(),
+			mantlemintConfig.RPCEndpoints,
+			mantlemintConfig.WSEndpoints,
+		)
+	}
 
 	// create indexer service
 	indexerInstance, indexerInstanceErr := indexer.NewIndexer("indexer", mantlemintConfig.Home)
