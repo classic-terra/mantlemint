@@ -1,20 +1,34 @@
 package main
 
 import (
+	"context"
 	"crypto/sha1"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"log"
+	"os"
+	"os/signal"
+	"runtime/debug"
+	"strconv"
+	"sync/atomic"
+	"syscall"
+
 	"github.com/cosmos/cosmos-sdk/baseapp"
 	sdk "github.com/cosmos/cosmos-sdk/types"
 	"github.com/gorilla/mux"
 	"github.com/spf13/viper"
+	tmjson "github.com/tendermint/tendermint/libs/json"
 	tmlog "github.com/tendermint/tendermint/libs/log"
 	"github.com/tendermint/tendermint/proxy"
+	"github.com/tendermint/tendermint/state"
 	tendermint "github.com/tendermint/tendermint/types"
+	tmdb "github.com/tendermint/tm-db"
 	terra "github.com/terra-money/core/app"
 	core "github.com/terra-money/core/types"
 	wasmconfig "github.com/terra-money/core/x/wasm/config"
 	blockFeeder "github.com/terra-money/mantlemint/block_feed"
+	feedp2p "github.com/terra-money/mantlemint/block_feed/p2p"
 	"github.com/terra-money/mantlemint/config"
 	"github.com/terra-money/mantlemint/db/heleveldb"
 	"github.com/terra-money/mantlemint/db/hld"
@@ -25,19 +39,37 @@ import (
 	"github.com/terra-money/mantlemint/mantlemint"
 	"github.com/terra-money/mantlemint/rpc"
 	"github.com/terra-money/mantlemint/store/rootmulti"
-	"io/ioutil"
-	"log"
-	"os"
-	"runtime/debug"
-	"strconv"
-
-	tmdb "github.com/tendermint/tm-db"
 )
 
-// initialize mantlemint for v0.34.x
+// Exit codes. An operator running this unattended for weeks needs to tell the
+// three endings apart without reading the log: a clean stop, a block that would
+// not apply (which at an era boundary means "swap in the next binary"), and a
+// block source that will never produce another block.
+const (
+	exitOK           = 0
+	exitError        = 1
+	exitInjectFailed = 2
+	exitFeedDied     = 3
+)
+
+var errFeedDied = errors.New("the block feed stopped for good")
+
 func main() {
-	mantlemintConfig := config.NewConfig()
+	os.Exit(run())
+}
+
+func run() int {
+	mantlemintConfig, configErr := config.NewConfig()
+	if configErr != nil {
+		log.Printf("[sync] configuration is invalid: %v", configErr)
+		return exitError
+	}
 	mantlemintConfig.Print()
+
+	// Signals break the loop at the top of an iteration, never inside one. A
+	// signal taken mid-block would leave the indexer at H with state at H-1.
+	ctx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stopSignals()
 
 	sdkConfig := sdk.GetConfig()
 	sdkConfig.SetCoinType(core.CoinType)
@@ -54,7 +86,8 @@ func main() {
 		Mode: heleveldb.DriverModeKeySuffixDesc,
 	})
 	if ldbErr != nil {
-		panic(ldbErr)
+		log.Printf("[sync] cannot open the mantlemint database: %v", ldbErr)
+		return exitError
 	}
 
 	var hldb = hld.ApplyHeightLimitedDB(
@@ -95,7 +128,8 @@ func main() {
 	appConns := proxy.NewAppConns(appCreator)
 	appConns.SetLogger(logger)
 	if startErr := appConns.OnStart(); startErr != nil {
-		panic(startErr)
+		log.Printf("[sync] cannot start the app connections: %v", startErr)
+		return exitError
 	}
 
 	go func() {
@@ -117,7 +151,11 @@ func main() {
 	)
 
 	// initialize using provided genesis
-	genesisDoc := getGenesisDoc(mantlemintConfig.GenesisPath)
+	genesisDoc, genesisErr := getGenesisDoc(mantlemintConfig.GenesisPath)
+	if genesisErr != nil {
+		log.Printf("[sync] cannot read the genesis document: %v", genesisErr)
+		return exitError
+	}
 	initialHeight := genesisDoc.InitialHeight
 
 	// set target initial write height to genesis.initialHeight;
@@ -127,59 +165,50 @@ func main() {
 
 	// initialize state machine with genesis
 	if initErr := mm.Init(genesisDoc); initErr != nil {
-		panic(initErr)
+		log.Printf("[sync] cannot initialise from genesis: %v", initErr)
+		return exitError
 	}
 
-	// flush to db; panic upon error (can't proceed)
+	// flush to db; this cannot be retried, so a failure ends the process
 	if rollback, flushErr := batchedOrigin.Flush(); flushErr != nil {
 		debug.PrintStack()
-		panic(flushErr)
+		log.Printf("[sync] cannot flush the genesis state: %v", flushErr)
+		return exitError
 	} else if rollback != nil {
 		rollback.Close()
 	}
 
 	// load initial state to mantlemint
 	if loadErr := mm.LoadInitialState(); loadErr != nil {
-		panic(loadErr)
+		log.Printf("[sync] cannot load the initial state: %v", loadErr)
+		return exitError
 	}
 
 	// initialization is done; clear write height
 	hldb.ClearWriteHeight()
 
-	// get blocks over some sort of transport, inject to mantlemint.
-	// BLOCK_DIR replays blocks downloaded ahead of time instead of joining a
-	// network this binary's consensus stack can no longer talk to.
-	var blockFeed blockFeeder.BlockFeed
-	if blockDir := os.Getenv("BLOCK_DIR"); blockDir != "" {
-		from := mm.GetCurrentHeight() + 1
-		to := from
-		if raw := os.Getenv("BLOCK_TO"); raw != "" {
-			parsed, parseErr := strconv.ParseInt(raw, 10, 64)
-			if parseErr != nil {
-				panic(fmt.Errorf("BLOCK_TO must be a number, got %q: %w", raw, parseErr))
-			}
-			to = parsed
-		}
+	// The flushed view the p2p feed verifies commits against. It must never be
+	// mantlemint's live state: Inject writes that unguarded from another
+	// goroutine, and it is one block ahead of what has actually been written.
+	chainData := &flushedChainData{hldb: hldb}
+	chainData.setLatest(mm.GetCurrentHeight())
 
-		fileFeed, feedErr := blockFeeder.NewFileSubscription(blockDir, from, to)
-		if feedErr != nil {
-			panic(feedErr)
-		}
-
-		log.Printf("[sync] replaying blocks %d..%d from %s", from, to, blockDir)
-		blockFeed = fileFeed
-	} else {
-		blockFeed = blockFeeder.NewAggregateBlockFeed(
-			mm.GetCurrentHeight(),
-			mantlemintConfig.RPCEndpoints,
-			mantlemintConfig.WSEndpoints,
-		)
+	blockFeed, startFeed, closeFeed, feedErr := newBlockFeed(mantlemintConfig, mm, chainData, logger)
+	if feedErr != nil {
+		log.Printf("[sync] cannot create the block feed: %v", feedErr)
+		return exitError
 	}
+	defer func() {
+		if err := closeFeed(); err != nil {
+			log.Printf("[sync] closing the block feed: %v", err)
+		}
+	}()
 
 	// create indexer service
 	indexerInstance, indexerInstanceErr := indexer.NewIndexer("indexer", mantlemintConfig.Home)
 	if indexerInstanceErr != nil {
-		panic(indexerInstanceErr)
+		log.Printf("[sync] cannot create the indexer: %v", indexerInstanceErr)
+		return exitError
 	}
 
 	indexerInstance.RegisterIndexerService("tx", tx.IndexTx)
@@ -212,61 +241,328 @@ func main() {
 	)
 
 	if rpcErr != nil {
-		panic(rpcErr)
+		log.Printf("[sync] cannot start the RPC server: %v", rpcErr)
+		return exitError
 	}
 
-	// start subscribing to block
 	if mantlemintConfig.DisableSync {
 		fmt.Println("running without sync...")
-		forever()
-	} else if cBlockFeed, blockFeedErr := blockFeed.Subscribe(0); blockFeedErr != nil {
-		panic(blockFeedErr)
-	} else {
-		var rollbackBatch tmdb.Batch
-		for {
-			feed := <-cBlockFeed
+		<-ctx.Done()
+		log.Printf("[sync] shutting down")
+		return exitOK
+	}
 
-			// open db batch
-			hldb.SetWriteHeight(feed.Block.Height)
-			batchedOrigin.Open()
-			if injectErr := mm.Inject(feed.Block); injectErr != nil {
-				// rollback last block
-				if rollbackBatch != nil {
-					fmt.Println("rollback previous block")
-					rollbackBatch.WriteSync()
-					rollbackBatch.Close()
-				}
+	// Joins the network and waits for a peer that can serve the next height.
+	// Deliberately after the RPC server: a node that cannot find peers still
+	// answers health checks, and says what is wrong.
+	if err := startFeed(ctx); err != nil {
+		log.Printf("[sync] cannot start the block feed: %v", err)
+		return exitError
+	}
 
-				debug.PrintStack()
-				panic(injectErr)
-			}
+	cBlockFeed, subscribeErr := blockFeed.Subscribe(0)
+	if subscribeErr != nil {
+		log.Printf("[sync] cannot subscribe to the block feed: %v", subscribeErr)
+		return exitError
+	}
 
-			// last block is okay -> dispose rollback batch
-			if rollbackBatch != nil {
-				rollbackBatch.Close()
-				rollbackBatch = nil
-			}
+	syncErr := runSyncLoop(ctx, syncLoop{
+		feed:          cBlockFeed,
+		dead:          feedDeath(blockFeed),
+		hldb:          hldb,
+		batchedOrigin: batchedOrigin,
+		mm:            mm,
+		indexer:       indexerInstance,
+		chainData:     chainData,
+		invalidate:    cacheInvalidateChan,
+	})
 
-			// run indexer BEFORE batch flush
-			if indexerErr := indexerInstance.Run(feed.Block, feed.BlockID, mm.GetCurrentEventCollector()); indexerErr != nil {
-				debug.PrintStack()
-				panic(indexerErr)
-			}
+	switch {
+	case syncErr == nil:
+		log.Printf("[sync] shut down cleanly")
+		return exitOK
+	case errors.Is(syncErr, errFeedDied):
+		log.Printf("[sync] %v", syncErr)
+		return exitFeedDied
+	default:
+		log.Printf("[sync] %v", syncErr)
+		return exitInjectFailed
+	}
+}
 
-			// flush db batch
-			// returns rollback batch that reverts current block injection
-			if rollback, flushErr := batchedOrigin.Flush(); flushErr != nil {
-				debug.PrintStack()
-				panic(flushErr)
-			} else {
-				rollbackBatch = rollback
-			}
+// syncLoop is everything the block loop touches. It is a struct so the loop can
+// be exercised without a database, an app, or a network.
+type syncLoop struct {
+	feed          chan *blockFeeder.BlockResult
+	dead          <-chan struct{}
+	hldb          *hld.HeightLimitedDB
+	batchedOrigin safe_batch.SafeBatchDBCloser
+	mm            mantlemint.Mantlemint
+	indexer       *indexer.Indexer
+	chainData     *flushedChainData
+	invalidate    chan int64
+}
 
-			hldb.ClearWriteHeight()
+// runSyncLoop applies blocks until the context is cancelled, the feed dies, or
+// a block will not apply.
+//
+// Shutdown is checked only at the top of an iteration. A block that has started
+// being applied is always finished, because the indexer write and the state
+// flush are two separate writes and stopping between them leaves them at
+// different heights.
+func runSyncLoop(ctx context.Context, loop syncLoop) error {
+	var rollbackBatch tmdb.Batch
+	defer func() {
+		if rollbackBatch != nil {
+			rollbackBatch.Close()
+		}
+	}()
 
-			cacheInvalidateChan <- feed.Block.Height
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-loop.dead:
+			return errFeedDied
+		default:
+		}
+
+		var result *blockFeeder.BlockResult
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-loop.dead:
+			return errFeedDied
+		case result = <-loop.feed:
+		}
+
+		// The RPC and websocket feeds push nil as a reconnect sentinel, and a
+		// closed channel yields nil too. Dereferencing it is how this loop used
+		// to die on a feed that went away.
+		if result == nil || result.Block == nil {
+			log.Printf("[sync] the block feed delivered no block; waiting for the next one")
+			continue
+		}
+
+		if err := applyBlock(loop, result, &rollbackBatch); err != nil {
+			return err
 		}
 	}
+}
+
+// applyBlock injects one block, indexes it, and flushes the batch. The three
+// are not independent: the rollback batch from the previous block is only
+// disposed of once this one has applied, because it is the only way back.
+func applyBlock(loop syncLoop, result *blockFeeder.BlockResult, rollbackBatch *tmdb.Batch) error {
+	height := result.Block.Height
+
+	loop.hldb.SetWriteHeight(height)
+	loop.batchedOrigin.Open()
+
+	if injectErr := loop.mm.Inject(result.Block); injectErr != nil {
+		// Roll the previous block back, so the database is left at a height
+		// that actually completed.
+		if *rollbackBatch != nil {
+			log.Printf("[sync] rolling the previous block back")
+			if err := (*rollbackBatch).WriteSync(); err != nil {
+				log.Printf("[sync] the rollback itself failed: %v", err)
+			}
+			(*rollbackBatch).Close()
+			*rollbackBatch = nil
+		}
+
+		debug.PrintStack()
+		return fmt.Errorf("block %d would not apply, which at an era boundary means this binary does not know the next upgrade: %w", height, injectErr)
+	}
+
+	// The previous block is now permanent; its rollback batch is spent.
+	if *rollbackBatch != nil {
+		(*rollbackBatch).Close()
+		*rollbackBatch = nil
+	}
+
+	// The indexer holds the block archive, and it writes before the state
+	// flush below. A crash in between leaves the archive one height ahead,
+	// which is what the startup reconciliation exists to notice.
+	if indexerErr := loop.indexer.Run(result.Block, result.BlockID, loop.mm.GetCurrentEventCollector()); indexerErr != nil {
+		debug.PrintStack()
+		return fmt.Errorf("block %d could not be indexed: %w", height, indexerErr)
+	}
+
+	rollback, flushErr := loop.batchedOrigin.Flush()
+	if flushErr != nil {
+		debug.PrintStack()
+		return fmt.Errorf("block %d could not be flushed: %w", height, flushErr)
+	}
+	*rollbackBatch = rollback
+
+	loop.hldb.ClearWriteHeight()
+
+	// Only now is the height readable through the flushed view, which is what
+	// the feed verifies the next block against.
+	loop.chainData.setLatest(height)
+
+	if loop.invalidate != nil {
+		loop.invalidate <- height
+	}
+
+	return nil
+}
+
+// feedDeath exposes a feed's terminal channel when it has one. Only the p2p
+// feed can die; the others stall or reconnect forever, so a feed that cannot
+// die is not made to pretend it can.
+func feedDeath(feed blockFeeder.BlockFeed) <-chan struct{} {
+	if dying, ok := feed.(interface{ Dead() <-chan struct{} }); ok {
+		return dying.Dead()
+	}
+
+	return nil
+}
+
+// flushedChainData is the validator source the p2p feed verifies commits
+// against. It reads through a view branched at the last fully written height,
+// so a block being applied concurrently is never visible.
+type flushedChainData struct {
+	hldb   *hld.HeightLimitedDB
+	latest atomic.Int64
+}
+
+func (c *flushedChainData) LatestHeight() int64 {
+	return c.latest.Load()
+}
+
+func (c *flushedChainData) setLatest(height int64) {
+	c.latest.Store(height)
+}
+
+func (c *flushedChainData) Validators(height int64) (*tendermint.ValidatorSet, error) {
+	view := c.hldb.BranchHeightLimitedDB(c.LatestHeight())
+
+	return state.NewStore(view).LoadValidators(height)
+}
+
+// newBlockFeed builds the configured block source. It returns the feed, a
+// function that joins the network, and a closer.
+//
+// Construction and starting are separate because the RPC server needs the feed
+// object (for IsSynced) before anything dials: a node that cannot find peers
+// should still answer health checks and say why.
+func newBlockFeed(
+	cfg config.Config,
+	mm mantlemint.Mantlemint,
+	chainData *flushedChainData,
+	logger tmlog.Logger,
+) (blockFeeder.BlockFeed, func(context.Context) error, func() error, error) {
+	noop := func(context.Context) error { return nil }
+
+	// BLOCK_DIR replays blocks downloaded ahead of time. It is what produced
+	// the first validated run of this binary and is kept only until the p2p
+	// feed has been exercised against live peers.
+	if blockDir := os.Getenv("BLOCK_DIR"); blockDir != "" {
+		from := mm.GetCurrentHeight() + 1
+		to := from
+		if raw := os.Getenv("BLOCK_TO"); raw != "" {
+			parsed, parseErr := strconv.ParseInt(raw, 10, 64)
+			if parseErr != nil {
+				return nil, nil, nil, fmt.Errorf("BLOCK_TO must be a number, got %q: %w", raw, parseErr)
+			}
+			to = parsed
+		}
+
+		fileFeed, feedErr := blockFeeder.NewFileSubscription(blockDir, from, to)
+		if feedErr != nil {
+			return nil, nil, nil, feedErr
+		}
+
+		log.Printf("[sync] replaying blocks %d..%d from %s", from, to, blockDir)
+
+		return fileFeed, noop, fileFeed.Close, nil
+	}
+
+	if cfg.BlockSource == config.BlockSourceP2P {
+		return newP2PFeed(cfg, mm, chainData, logger)
+	}
+
+	feed := blockFeeder.NewAggregateBlockFeed(
+		mm.GetCurrentHeight(),
+		cfg.RPCEndpoints,
+		cfg.WSEndpoints,
+	)
+
+	return feed, noop, feed.Close, nil
+}
+
+// newP2PFeed wires the consumer-only p2p node, its reactor and the verifying
+// subscription.
+func newP2PFeed(
+	cfg config.Config,
+	mm mantlemint.Mantlemint,
+	chainData *flushedChainData,
+	logger tmlog.Logger,
+) (blockFeeder.BlockFeed, func(context.Context) error, func() error, error) {
+	// On a database initialised from genesis and nothing else this is the
+	// chain's own first block: mantlemint reports InitialHeight-1 when it has
+	// applied nothing. Starting one height later would silently produce an
+	// unusable archive.
+	startHeight := feedp2p.StartHeight(mm.GetCurrentHeight())
+	log.Printf("[sync] p2p block source, first height to fetch is %d", startHeight)
+
+	reactor, reactorErr := feedp2p.NewReactor(feedp2p.ReactorConfig{
+		StartHeight: startHeight,
+		Logger:      logger.With("module", "blocksync"),
+	})
+	if reactorErr != nil {
+		return nil, nil, nil, reactorErr
+	}
+
+	node, nodeErr := feedp2p.NewNode(feedp2p.NodeConfig{
+		ChainID:              cfg.ChainID,
+		Home:                 cfg.Home,
+		ListenAddress:        cfg.P2PListenAddress,
+		PersistentPeers:      cfg.P2PPersistentPeers,
+		Seeds:                cfg.P2PSeeds,
+		Moniker:              cfg.P2PMoniker,
+		BlockProtocolVersion: cfg.P2PBlockProtocolVersion,
+		Logger:               logger,
+	}, reactor)
+	if nodeErr != nil {
+		return nil, nil, nil, nodeErr
+	}
+
+	subscription, subscriptionErr := feedp2p.NewSubscription(feedp2p.SubscriptionConfig{
+		ChainID:    cfg.ChainID,
+		Source:     reactor,
+		Validators: chainData,
+	})
+	if subscriptionErr != nil {
+		return nil, nil, nil, subscriptionErr
+	}
+
+	start := func(ctx context.Context) error {
+		if err := node.Start(); err != nil {
+			return err
+		}
+
+		// Asking the peers is the whole of the chain-start check: rather than
+		// refusing to fetch deep history in advance, find out whether anyone
+		// actually retains it, and name each peer's base when nobody does.
+		return feedp2p.AwaitPeersThatCanServe(ctx, feedp2p.StartupConfig{
+			Pool:                 reactor.Pool(),
+			NextHeight:           startHeight,
+			ChainID:              cfg.ChainID,
+			BlockProtocolVersion: node.NodeInfo().ProtocolVersion.Block,
+			Seeds:                cfg.P2PSeeds,
+			PersistentPeers:      cfg.P2PPersistentPeers,
+			AddrBookPath:         node.AddrBookPath(),
+		})
+	}
+
+	closer := func() error {
+		return errors.Join(subscription.Close(), node.Close())
+	}
+
+	return subscription, start, closer, nil
 }
 
 // Pass this in as an option to use a dbStoreAdapter instead of an IAVLStore for simulation speed.
@@ -274,21 +570,27 @@ func fauxMerkleModeOpt(app *baseapp.BaseApp) {
 	app.SetFauxMerkleMode()
 }
 
-func getGenesisDoc(genesisPath string) *tendermint.GenesisDoc {
-	jsonBlob, _ := ioutil.ReadFile(genesisPath)
+// getGenesisDoc reads the genesis document once. It used to be read twice --
+// once to checksum, once to parse -- which on columbus-5's 1.31 GB genesis
+// meant two full reads and two 1.31 GB slices alive at the same time, at the
+// exact moment the process is about to materialise the whole export in memory.
+func getGenesisDoc(genesisPath string) (*tendermint.GenesisDoc, error) {
+	jsonBlob, readErr := os.ReadFile(genesisPath)
+	if readErr != nil {
+		return nil, fmt.Errorf("cannot read %s: %w", genesisPath, readErr)
+	}
+
 	shasum := sha1.New()
 	shasum.Write(jsonBlob)
-	sum := hex.EncodeToString(shasum.Sum(nil))
+	log.Printf("[v0.34.x/sync] genesis shasum=%s", hex.EncodeToString(shasum.Sum(nil)))
 
-	log.Printf("[v0.34.x/sync] genesis shasum=%s", sum)
-
-	if genesis, genesisErr := tendermint.GenesisDocFromFile(genesisPath); genesisErr != nil {
-		panic(genesisErr)
-	} else {
-		return genesis
+	genesis := &tendermint.GenesisDoc{}
+	if err := tmjson.Unmarshal(jsonBlob, genesis); err != nil {
+		return nil, fmt.Errorf("cannot parse %s: %w", genesisPath, err)
 	}
-}
+	if err := genesis.ValidateAndComplete(); err != nil {
+		return nil, fmt.Errorf("%s is not a valid genesis document: %w", genesisPath, err)
+	}
 
-func forever() {
-	<-(chan int)(nil)
+	return genesis, nil
 }
