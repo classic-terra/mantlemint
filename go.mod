@@ -1,6 +1,6 @@
 module github.com/terra-money/mantlemint
 
-go 1.17
+go 1.21
 
 require (
 	github.com/cosmos/cosmos-sdk v0.44.5

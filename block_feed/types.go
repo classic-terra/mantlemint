@@ -13,6 +13,11 @@ type BlockFeed interface {
 
 	// Subscribe starts subscription to the block source
 	Subscribe(rpcIndex int) (chan *BlockResult, error)
+
+	// IsSynced reports whether the feed believes it is at the chain tip.
+	// The RPC layer serves this to readers, so it belongs on the interface
+	// rather than on one concrete feed.
+	IsSynced() bool
 }
 
 type BlockResult struct {

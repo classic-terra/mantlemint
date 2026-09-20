@@ -201,7 +201,7 @@ func (mm *Instance) safeRunBefore(block *tendermint.Block) error {
 }
 
 func (mm *Instance) safeRunAfter(block *tendermint.Block, events *EventCollector) error {
-	if mm.runBefore != nil {
+	if mm.runAfter != nil {
 		return mm.runAfter(block, events)
 	} else {
 		return nil

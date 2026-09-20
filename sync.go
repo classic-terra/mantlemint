@@ -149,13 +149,7 @@ func main() {
 	// get blocks over some sort of transport, inject to mantlemint.
 	// BLOCK_DIR replays blocks downloaded ahead of time instead of joining a
 	// network this binary's consensus stack can no longer talk to.
-	type selectableFeed interface {
-		Subscribe(rpcIndex int) (chan *blockFeeder.BlockResult, error)
-		IsSynced() bool
-		Close() error
-	}
-
-	var blockFeed selectableFeed
+	var blockFeed blockFeeder.BlockFeed
 	if blockDir := os.Getenv("BLOCK_DIR"); blockDir != "" {
 		from := mm.GetCurrentHeight() + 1
 		to := from

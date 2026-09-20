@@ -54,6 +54,12 @@ func (rpc *RPCSubscription) Subscribe(_ int) (chan *BlockResult, error) {
 	return rpc.cSub, nil
 }
 
+// IsSynced is always false: the RPC feed replays a bounded range of past
+// blocks on demand, so it never follows the chain tip on its own.
+func (rpc *RPCSubscription) IsSynced() bool {
+	return false
+}
+
 func (rpc *RPCSubscription) Close() error {
 	return nil
 }

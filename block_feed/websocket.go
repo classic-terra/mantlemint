@@ -2,16 +2,22 @@ package block_feed
 
 import (
 	"encoding/json"
-	"github.com/gorilla/websocket"
 	"log"
+	"sync/atomic"
+
+	"github.com/gorilla/websocket"
 )
 
 var _ BlockFeed = (*WSSubscription)(nil)
 
 type WSSubscription struct {
 	wsEndpoints []string
-	ws          *websocket.Conn
-	c           chan *BlockResult
+	// ws is written by Subscribe and read by IsSynced and Close, which run on
+	// different goroutines: IsSynced is polled from RPC handlers while
+	// Subscribe runs on the feed's own goroutine. It is held behind an
+	// atomic.Pointer rather than a bare field for that reason.
+	ws atomic.Pointer[websocket.Conn]
+	c  chan *BlockResult
 }
 
 type handshake struct {
@@ -28,7 +34,6 @@ type params struct {
 func NewWSSubscription(wsEndpoints []string) (*WSSubscription, error) {
 	return &WSSubscription{
 		wsEndpoints: wsEndpoints,
-		ws:          nil,
 	}, nil
 }
 
@@ -40,7 +45,7 @@ func (ws *WSSubscription) Subscribe(rpcIndex int) (chan *BlockResult, error) {
 		return nil, err
 	}
 
-	ws.ws = socket
+	ws.ws.Store(socket)
 
 	var request = &handshake{
 		JSONRPC: "2.0",
@@ -54,13 +59,13 @@ func (ws *WSSubscription) Subscribe(rpcIndex int) (chan *BlockResult, error) {
 	log.Print("Subscribing to tendermint rpc...")
 
 	// should not fail here
-	if err := ws.ws.WriteJSON(request); err != nil {
+	if err := socket.WriteJSON(request); err != nil {
 		return nil, err
 	}
 
 	// handle initial message
 	// by setting c.initialized to true, we prevent message mishandling
-	if err := handleInitialHandhake(ws.ws); err != nil {
+	if err := handleInitialHandhake(socket); err != nil {
 		return nil, err
 	}
 
@@ -70,14 +75,25 @@ func (ws *WSSubscription) Subscribe(rpcIndex int) (chan *BlockResult, error) {
 	c := make(chan *BlockResult)
 	ws.c = c
 
-	go receiveBlockEvents(ws.ws, c)
+	go receiveBlockEvents(socket, c)
 
 	// start receiving blocks
 	return c, nil
 }
 
+// IsSynced reports whether the websocket is connected; a websocket feed
+// delivers blocks as they are committed, so a live connection is the whole
+// of its sync condition. Before Subscribe runs there is no connection.
+func (ws *WSSubscription) IsSynced() bool {
+	return ws.ws.Load() != nil
+}
+
 func (ws *WSSubscription) Close() error {
-	return ws.ws.Close()
+	// Close is reachable before Subscribe ever established a connection.
+	if socket := ws.ws.Load(); socket != nil {
+		return socket.Close()
+	}
+	return nil
 }
 
 // tendermint rpc sends the "subscription ok" for the intiail response
