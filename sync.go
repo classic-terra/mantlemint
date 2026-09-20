@@ -10,7 +10,6 @@ import (
 	"os"
 	"os/signal"
 	"runtime/debug"
-	"strconv"
 	"sync/atomic"
 	"syscall"
 
@@ -60,6 +59,8 @@ func main() {
 }
 
 func run() int {
+	log.Printf("[sync] %s", VersionInfo())
+
 	mantlemintConfig, configErr := config.NewConfig()
 	if configErr != nil {
 		log.Printf("[sync] configuration is invalid: %v", configErr)
@@ -516,30 +517,6 @@ func newBlockFeed(
 	logger tmlog.Logger,
 ) (blockFeeder.BlockFeed, func(context.Context) error, func() error, error) {
 	noop := func(context.Context) error { return nil }
-
-	// BLOCK_DIR replays blocks downloaded ahead of time. It is what produced
-	// the first validated run of this binary and is kept only until the p2p
-	// feed has been exercised against live peers.
-	if blockDir := os.Getenv("BLOCK_DIR"); blockDir != "" {
-		from := mm.GetCurrentHeight() + 1
-		to := from
-		if raw := os.Getenv("BLOCK_TO"); raw != "" {
-			parsed, parseErr := strconv.ParseInt(raw, 10, 64)
-			if parseErr != nil {
-				return nil, nil, nil, fmt.Errorf("BLOCK_TO must be a number, got %q: %w", raw, parseErr)
-			}
-			to = parsed
-		}
-
-		fileFeed, feedErr := blockFeeder.NewFileSubscription(blockDir, from, to)
-		if feedErr != nil {
-			return nil, nil, nil, feedErr
-		}
-
-		log.Printf("[sync] replaying blocks %d..%d from %s", from, to, blockDir)
-
-		return fileFeed, noop, fileFeed.Close, nil
-	}
 
 	if cfg.BlockSource == config.BlockSourceP2P {
 		return newP2PFeed(cfg, mm, chainData, logger)

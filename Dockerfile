@@ -1,6 +1,10 @@
-# docker build . -t cosmwasm/wasmd:latest
-# docker run --rm -it cosmwasm/wasmd:latest /bin/sh
-FROM golang:1.17-alpine3.14 AS go-builder
+# The era-1 binary of the genesis sync: terra core v0.5.x, tendermint 0.34,
+# cosmos-sdk 0.44. Build with `make build-static`.
+#
+# The Go version tracks what this tree actually builds with; the wasmvm pin does
+# not move, because it is part of what makes 2021 blocks execute the way they
+# executed in 2021.
+FROM golang:1.21-alpine3.19 AS go-builder
 
 # this comes from standard alpine nightly file
 #  https://github.com/rust-lang/docker-rust-nightly/blob/master/alpine3.12/Dockerfile
@@ -21,7 +25,15 @@ ADD https://github.com/cosmwasm/wasmvm/releases/download/v0.16.6/libwasmvm_muslc
 RUN git clone --depth 1 https://github.com/microsoft/mimalloc; cd mimalloc; mkdir build; cd build; cmake ..; make -j$(nproc); make install
 
 # force it to use static lib (from above) not standard libgo_cosmwasm.so file
-RUN LEDGER_ENABLED=false go build -work -tags muslc,linux -mod=readonly -ldflags="-extldflags '-L/code/mimalloc/build -lmimalloc -static'" -o build/mantlemint ./sync.go
+# Stamped in rather than derived at runtime: this binary is carried to a
+# machine with no checkout, and "which mantlemint is this" has to be answerable
+# from the log of a process that has been running for weeks.
+ARG GIT_VERSION=dev
+ARG GIT_COMMIT=unknown
+
+RUN LEDGER_ENABLED=false go build -work -tags muslc,linux -mod=readonly \
+    -ldflags="-X main.Version=${GIT_VERSION} -X main.Commit=${GIT_COMMIT} -extldflags '-L/code/mimalloc/build -lmimalloc -static'" \
+    -o build/mantlemint .
 
 FROM alpine:3.12
 

@@ -14,7 +14,6 @@ var (
 	_ BlockFeed = (*AggregateSubscription)(nil)
 	_ BlockFeed = (*RPCSubscription)(nil)
 	_ BlockFeed = (*WSSubscription)(nil)
-	_ BlockFeed = (*FileSubscription)(nil)
 )
 
 func TestRPCFeedNeverClaimsToFollowTheTip(t *testing.T) {
