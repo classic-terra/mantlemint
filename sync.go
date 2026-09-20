@@ -35,6 +35,7 @@ import (
 	"github.com/terra-money/mantlemint/db/safe_batch"
 	"github.com/terra-money/mantlemint/indexer"
 	"github.com/terra-money/mantlemint/indexer/block"
+	indexerheight "github.com/terra-money/mantlemint/indexer/height"
 	"github.com/terra-money/mantlemint/indexer/tx"
 	"github.com/terra-money/mantlemint/mantlemint"
 	"github.com/terra-money/mantlemint/rpc"
@@ -213,6 +214,17 @@ func run() int {
 
 	indexerInstance.RegisterIndexerService("tx", tx.IndexTx)
 	indexerInstance.RegisterIndexerService("block", block.IndexBlock)
+
+	// The height marker lands in the same batch as the block record, so the
+	// two can never disagree. It is what makes the archive's extent knowable:
+	// the indexer database is snappy-wrapped and supports no iterators, so
+	// there is no way to scan for the highest key.
+	indexerInstance.RegisterIndexerService("height", indexerheight.IndexHeight)
+
+	if err := reconcileArchive(indexerInstance.DB(), mm.GetCurrentHeight()); err != nil {
+		log.Printf("[sync] %v", err)
+		return exitError
+	}
 
 	abcicli, _ := appCreator.NewABCIClient()
 	rpccli := rpc.NewRpcClient(abcicli)
@@ -407,6 +419,55 @@ func applyBlock(loop syncLoop, result *blockFeeder.BlockResult, rollbackBatch *t
 	}
 
 	return nil
+}
+
+// reconcileArchive compares how far the block archive goes against how far the
+// state goes, and refuses to continue when they cannot both be true.
+//
+// They are written at two separate points of the same loop -- the indexer
+// batch, then the state flush -- with no transaction spanning them. A crash, an
+// OOM or a kill between the two leaves the archive exactly one height ahead.
+// That window is expected and recoverable: the block is re-applied and the
+// record overwritten with an identical one.
+//
+// Anything else is not. An archive further ahead than that, or behind the
+// state at all, means it is no longer a contiguous record of the run that
+// produced it -- which is the one property a later replay depends on. Guessing
+// which of the two is right would silently produce an archive with a hole in
+// it, and the hole would only be found at the end of a multi-week run.
+func reconcileArchive(indexerDB tmdb.DB, stateHeight int64) error {
+	archiveHeight, indexed, err := indexerheight.LoadLastKnownHeight(indexerDB)
+	if err != nil {
+		return fmt.Errorf("cannot read how far the block archive goes: %w", err)
+	}
+
+	if !indexed {
+		// Either a fresh database, or one written before the height marker was
+		// registered. Neither can be reconciled, and neither is a fault.
+		log.Printf("[sync] block archive: empty (state is at height %d)", stateHeight)
+		return nil
+	}
+
+	log.Printf("[sync] block archive is at height %d, state is at height %d", archiveHeight, stateHeight)
+
+	switch {
+	case archiveHeight == stateHeight:
+		return nil
+	case archiveHeight == stateHeight+1:
+		log.Printf("[sync] the archive is one height ahead of the state, which is the expected crash window; height %d will be applied again", archiveHeight)
+		return nil
+	case archiveHeight > stateHeight:
+		return fmt.Errorf(
+			"the block archive is at height %d but the state is only at %d, a gap of %d blocks. The archive is written just before the state, "+
+				"so one height of difference is an interrupted block; more than that means the two databases are not from the same run. "+
+				"Continuing would leave a hole in the archive that only surfaces at the end of the sync",
+			archiveHeight, stateHeight, archiveHeight-stateHeight)
+	default:
+		return fmt.Errorf(
+			"the block archive is at height %d but the state is already at %d, so %d block(s) were applied without being archived. "+
+				"The archive is no longer a contiguous record and a later replay would stop at the hole",
+			archiveHeight, stateHeight, stateHeight-archiveHeight)
+	}
 }
 
 // feedDeath exposes a feed's terminal channel when it has one. Only the p2p

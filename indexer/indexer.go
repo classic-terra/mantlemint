@@ -58,6 +58,13 @@ func (idx *Indexer) Run(block *tm.Block, blockId *tm.BlockID, evc *mantlemint.Ev
 	return nil
 }
 
+// DB exposes the indexer's database. The block archive lives in it, so its
+// contents have to be readable from outside -- in particular to reconcile how
+// far the archive goes against how far the state goes.
+func (idx *Indexer) DB() tmdb.DB {
+	return idx.db
+}
+
 func (idx *Indexer) RegisterRESTRoute(router *mux.Router, registerer RESTRouteRegisterer) {
 	registerer(router, idx.db)
 }

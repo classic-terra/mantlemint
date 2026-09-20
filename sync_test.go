@@ -10,7 +10,9 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	tendermint "github.com/tendermint/tendermint/types"
+	tmdb "github.com/tendermint/tm-db"
 	blockFeeder "github.com/terra-money/mantlemint/block_feed"
+	indexerheight "github.com/terra-money/mantlemint/indexer/height"
 )
 
 // The loop is exercised without a database, an app or a network: everything it
@@ -235,3 +237,60 @@ func TestTheExitCodesAreDistinct(t *testing.T) {
 
 var _ = tendermint.GenesisDoc{}
 var _ = errors.Is
+
+// --- archive reconciliation -------------------------------------------------
+
+func archiveAt(t *testing.T, height int64) tmdb.DB {
+	t.Helper()
+
+	db := tmdb.NewMemDB()
+	batch := db.NewBatch()
+	assert.NoError(t, indexerheight.IndexHeight(batch, &tendermint.Block{Header: tendermint.Header{Height: height}}, nil, nil))
+	assert.NoError(t, batch.WriteSync())
+	assert.NoError(t, batch.Close())
+
+	return db
+}
+
+func TestAFreshDatabaseReconcilesWithNothingToCompare(t *testing.T) {
+	assert.NoError(t, reconcileArchive(tmdb.NewMemDB(), 4724000))
+}
+
+func TestAnArchiveLevelWithTheStateReconciles(t *testing.T) {
+	assert.NoError(t, reconcileArchive(archiveAt(t, 4724021), 4724021))
+}
+
+// The archive is written just before the state flush, so one height of
+// difference is an interrupted block, not corruption.
+func TestAnArchiveOneHeightAheadIsTheExpectedCrashWindow(t *testing.T) {
+	assert.NoError(t, reconcileArchive(archiveAt(t, 4724022), 4724021))
+}
+
+func TestAnArchiveFurtherAheadThanOneBlockIsRefused(t *testing.T) {
+	err := reconcileArchive(archiveAt(t, 4724030), 4724021)
+
+	assert.Error(t, err)
+	// Both numbers have to be in the message: they are what an operator acts on.
+	assert.Contains(t, err.Error(), "4724030")
+	assert.Contains(t, err.Error(), "4724021")
+	assert.Contains(t, err.Error(), "9 blocks")
+}
+
+// Blocks applied without being archived leave a hole a later replay stops at.
+func TestAnArchiveBehindTheStateIsRefused(t *testing.T) {
+	err := reconcileArchive(archiveAt(t, 4724010), 4724021)
+
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "4724010")
+	assert.Contains(t, err.Error(), "4724021")
+	assert.Contains(t, err.Error(), "11 block(s)")
+}
+
+func TestACorruptArchiveMarkerIsRefusedRatherThanIgnored(t *testing.T) {
+	db := tmdb.NewMemDB()
+	assert.NoError(t, db.Set([]byte("lastKnownHeight"), []byte("{not json")))
+
+	err := reconcileArchive(db, 4724021)
+
+	assert.Error(t, err)
+}
