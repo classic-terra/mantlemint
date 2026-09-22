@@ -416,6 +416,43 @@ func TestTheGenesisFlushWritesTheGenesisMarkerOnlyWhenThereIsNoWatermark(t *test
 	assert.Equal(t, blockWatermark(testInitialHeight), watermarkOf(t, d))
 }
 
+// A block that writes no history still moves the state to its height, so it
+// has to move the watermark too. Before, a block flush wrote the watermark
+// only alongside [2] records, and a block that wrote none left the watermark a
+// height behind the state: startup would have reported a history hole at a
+// height that has none.
+func TestABlockThatWritesNoHistoryStillMovesTheWatermark(t *testing.T) {
+	d := openTiered(t, newTierDirs(t))
+	s := newStack(t, d)
+	s.blocks(1, 4)
+	historyBefore := withoutWatermark(tierDump(t, d.cold))
+
+	rollback, err := s.flush(5, hashOf(5), false, func(tmdb.DB) {})
+	require.NoError(t, err)
+
+	assert.Equal(t, blockWatermark(5), watermarkOf(t, d))
+	assert.Equal(t, historyBefore, withoutWatermark(tierDump(t, d.cold)), "the block wrote no history")
+
+	// Its rollback still takes the watermark back below it.
+	require.NoError(t, rollback.WriteSync())
+	require.NoError(t, rollback.Close())
+	assert.Equal(t, Watermark{Kind: WatermarkRolledBack, Height: 4}, watermarkOf(t, d))
+}
+
+// The genesis flush keeps both of its conditions: without history it writes
+// no watermark, even on a store that has none.
+func TestAnEmptyGenesisFlushWritesNoWatermark(t *testing.T) {
+	d := openTiered(t, newTierDirs(t))
+
+	rollback, err := newStack(t, d).flush(testInitialHeight, nil, true, func(tmdb.DB) {})
+	require.NoError(t, err)
+	require.NoError(t, rollback.Close())
+
+	_, found, err := d.Watermark()
+	require.NoError(t, err)
+	assert.False(t, found)
+}
+
 func TestAFlushThatNamesNoBlockRefusesToWriteEitherTier(t *testing.T) {
 	d := openTiered(t, newTierDirs(t))
 	s := newStack(t, d)

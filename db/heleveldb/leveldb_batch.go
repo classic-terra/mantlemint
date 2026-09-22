@@ -33,8 +33,8 @@ type LevelBatch struct {
 	identity *flushIdentity
 	binary   BinaryIdentity
 
-	// historyRecords counts the [2] records in cold. Only a batch holding
-	// history moves the watermark.
+	// historyRecords counts the [2] records in cold. Only a genesis flush
+	// holding history moves the watermark; a block's flush always does.
 	historyRecords int
 
 	// watermarkStaged is set once the watermark, or the decision not to write
@@ -147,15 +147,20 @@ func (b *LevelBatch) writeTiers(commit func(tmdb.Batch) error) error {
 // trustworthy: it commits atomically with the history it describes, so it can
 // never claim history that did not land, nor miss history that did.
 //
-// A batch with no history writes no watermark. The startup flush of genesis
-// state runs on every start, and on a database that is already synced it is
-// empty; if it wrote a watermark, every restart would drag the watermark back
-// to the chain's initial height.
+// A flush that names a block always writes the block's watermark, whether or
+// not the block wrote any history. The watermark says how far the cold store
+// has got, and startup compares it with the state: a block that wrote no [2]
+// record but still moved the state to H would otherwise leave the watermark at
+// H-1, and startup would report a history hole that is not there.
 //
-// The genesis flush writes a watermark only when there is none. On a database
-// where no block has committed, genesis state is written again on every
-// restart, and must not overwrite a watermark a block has since written. This
-// is the watermark's only read, once per start.
+// The genesis flush is different, and writes a watermark only when it holds
+// history and there is no watermark yet. It runs on every start. On a database
+// that is already synced mm.Init does nothing and the flush is empty; if it
+// wrote a watermark, every restart would drag the watermark back to the
+// chain's initial height. On a database where no block has committed, genesis
+// state is written again on every restart, and must not overwrite a watermark
+// a block has since written. This is the watermark's only read, once per
+// start. A flush that names nothing and holds no history writes nothing.
 //
 // The inverse is computed from this batch's height, not read back and not
 // taken from the sync loop, so nothing uninitialised can reach the disk. A
@@ -163,11 +168,14 @@ func (b *LevelBatch) writeTiers(commit func(tmdb.Batch) error) error {
 // the rollback cannot know. A genesis watermark only exists because there was
 // none before it, so its inverse deletes it.
 func (b *LevelBatch) stageWatermark() error {
-	if b.watermarkStaged || b.historyRecords == 0 {
+	if b.watermarkStaged {
 		return nil
 	}
 	id := b.identity
 	if id == nil {
+		if b.historyRecords == 0 {
+			return nil
+		}
 		return fmt.Errorf("no block was named for this flush, so the cold watermark cannot say what wrote its history; " +
 			"the sync loop must call SetFlushIdentity before opening each batch")
 	}
@@ -175,6 +183,10 @@ func (b *LevelBatch) stageWatermark() error {
 	var forward Watermark
 	var undo func() error
 	if id.genesis {
+		if b.historyRecords == 0 {
+			b.watermarkStaged = true
+			return nil
+		}
 		_, found, err := ReadWatermark(b.coldDB)
 		if err != nil {
 			return err
