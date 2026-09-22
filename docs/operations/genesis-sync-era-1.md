@@ -123,6 +123,14 @@ database that keeps its history in one store refuses to start with
 or with a cold store from another run. Both refusals happen before any block is
 fetched, exit 1, and name what to change.
 
+**Memory with two stores.** Each store opens with the same engine settings a
+single store uses: a 64 MiB write buffer, allocated at once, and a block cache
+of up to 1 GiB, which fills only as blocks are read. Two stores therefore cost
+64 MiB more from the start, and up to 1 GiB more once historical queries warm
+the history store's cache. That cache is deliberate: historical queries are the
+reads that go to the disks, and it is what keeps repeated ones off them. Next to
+the ~25 GB the first block needs, this does not change what to provision.
+
 ### A dictionary for the history store
 
 A two-store database compresses its history with zstd and a trained
