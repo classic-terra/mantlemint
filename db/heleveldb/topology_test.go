@@ -432,6 +432,89 @@ func TestAWarmStoreWithStateButNoHistoryOrTopologyIsRefused(t *testing.T) {
 	assert.Empty(t, keysWithPrefix(storeDump(t, dirs.warm), cTopologyPrefix))
 }
 
+// --- a cold store where the warm store should be -----------------------------
+
+// MANTLEMINT_HOME pointed at the cold store's directory, MANTLEMINT_COLD_DIR
+// unset. Adopting the cold store as a legacy single store (it has keys, history
+// and no warm topology record) would let the genesis flush write unenveloped
+// history into it, which the cold encoding later misreads.
+func TestAColdStoreOpenedAsTheWarmPathIsRefusedBeforeAnythingIsWritten(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(t *testing.T) string
+	}{
+		{"a tiered database's cold store", func(t *testing.T) string {
+			dirs, _ := newTieredDatabase(t)
+			return dirs.cold
+		}},
+		{"the cold store of a new database that holds only its identity", func(t *testing.T) string {
+			dirs := newTierDirs(t)
+			require.NoError(t, mustOpenManaged(t, dirs.warm, dirs.cold).Close())
+			return dirs.cold
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cold := tc.setup(t)
+			before := storeDump(t, cold)
+			require.Empty(t, keysWithPrefix(before, cCurrentDataPrefix))
+
+			_, err := openManagedDriver(t, cold, "")
+			requireRefused(t, err, tierPath(cold, "test"), "it is the cold store of a two-store database",
+				homeVariable, coldDirVariable+" is not set", "Nothing was written")
+			assert.Equal(t, before, storeDump(t, cold), "the refused start wrote to the cold store")
+		})
+	}
+}
+
+func TestSwappedWarmAndColdDirectoriesAreRefusedAndBothStoresAreUnchanged(t *testing.T) {
+	dirs, _ := newTieredDatabase(t)
+	warmBefore, coldBefore := storeDump(t, dirs.warm), storeDump(t, dirs.cold)
+	warmFiles := fileTree(t, dirs.warm)
+
+	_, err := openManagedDriver(t, dirs.cold, dirs.warm)
+	requireRefused(t, err, tierPath(dirs.cold, "test"), "it is the cold store of a two-store database",
+		coldDirVariable+" is "+dirs.warm, "Nothing was written")
+	assert.Equal(t, warmFiles, fileTree(t, dirs.warm), "the refused start touched the store named as cold")
+	assert.Equal(t, coldBefore, storeDump(t, dirs.cold), "the refused start wrote to the cold store")
+	assert.Equal(t, warmBefore, storeDump(t, dirs.warm), "the refused start wrote to the warm store")
+
+	// The pair still opens the right way round.
+	require.NoError(t, mustOpenManaged(t, dirs.warm, dirs.cold).Close())
+}
+
+// A cold store an earlier, misconfigured start opened as the warm store holds
+// records no cold store holds. It is refused, not adopted, whichever way it is
+// opened.
+func TestAColdStoreHoldingWarmOnlyRecordsIsRefused(t *testing.T) {
+	single, err := encodeWarmTopology(Topology{Layout: LayoutSingle, Encoding: EncodingRaw})
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name, holds string
+		key, value  []byte
+	}{
+		{"a warm topology record", "a warm topology record", warmTopologyKey, single},
+		{"a current value", "current state ([0] records)", prefixCurrentDataKey([]byte("params")), []byte{0, 'x'}},
+		{"an iterator index entry", "an iterator index ([1] records)", prefixKeysForIteratorKey([]byte("params")), []byte{0}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dirs, _ := newTieredDatabase(t)
+			withStore(t, dirs.cold, func(db *tmdb.GoLevelDB) { require.NoError(t, db.SetSync(tc.key, tc.value)) })
+			before := storeDump(t, dirs.cold)
+
+			_, err := openManagedDriver(t, dirs.warm, dirs.cold)
+			requireRefused(t, err, "the cold store "+tierPath(dirs.cold, "test"), "holds "+tc.holds,
+				"which a cold store never holds", homeVariable)
+
+			_, err = OpenHistoryReadOnly(dirs.cold, "test")
+			requireRefused(t, err, "holds "+tc.holds, "which a cold store never holds")
+
+			_, err = openManagedDriver(t, dirs.cold, "")
+			requireRefused(t, err, tierPath(dirs.cold, "test"), "a cold identity record")
+			assert.Equal(t, before, storeDump(t, dirs.cold), "a refused start wrote to the cold store")
+		})
+	}
+}
+
 // --- mismatched pairs -------------------------------------------------------
 
 func TestATieredWarmStoreWithoutAColdPathIsRefusedNamingTheVariable(t *testing.T) {

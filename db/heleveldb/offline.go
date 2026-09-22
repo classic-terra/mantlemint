@@ -91,6 +91,24 @@ func OpenHistoryReadOnly(dir, name string) (tmdb.DB, error) {
 }
 
 func historyView(db *tmdb.GoLevelDB, path string) (tmdb.DB, error) {
+	// A store holding the cold identity next to a warm-only record is a cold
+	// store an earlier start opened as the warm store. Neither reading of it
+	// -- raw, as its warm record says, or through the encoding, as its
+	// identity says -- is trustworthy.
+	isCold, err := db.Has(coldIdentityKey)
+	if err != nil {
+		return nil, fmt.Errorf("cannot read the identity of %s: %w", path, err)
+	}
+	if isCold {
+		holds, err := warmOnlyRecord(db)
+		if err != nil {
+			return nil, fmt.Errorf("cannot inspect %s: %w", path, err)
+		}
+		if holds != "" {
+			return nil, refuseDamagedCold(path, holds)
+		}
+	}
+
 	raw, err := db.Get(warmTopologyKey)
 	if err != nil {
 		return nil, fmt.Errorf("cannot read the topology of %s: %w", path, err)

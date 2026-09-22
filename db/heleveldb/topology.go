@@ -72,6 +72,10 @@ var (
 // know what to change.
 const coldDirVariable = "MANTLEMINT_COLD_DIR"
 
+// homeVariable is the setting DriverConfig.Dir comes from, the directory of the
+// warm store (or of the only store).
+const homeVariable = "MANTLEMINT_HOME"
+
 // coldInitDictionaryVariable is the setting DriverConfig.ColdInitDictionary
 // comes from, named in its refusals for the same reason.
 const coldInitDictionaryVariable = "MANTLEMINT_COLD_INIT_DICT"
@@ -435,6 +439,20 @@ func openManaged(config *DriverConfig, warm *tmdb.GoLevelDB) (*Driver, error) {
 			if err := checkKnownEncoding("warm", warmPath, t.Encoding); err != nil {
 				return nil, err
 			}
+			// A single store never holds a cold-only record. One that does is
+			// a cold store an earlier start adopted as a single store, before
+			// that start was refused; see refuseColdAsWarm.
+			holds, err := coldOnlyRecord(warm)
+			if err != nil {
+				return nil, fmt.Errorf("cannot inspect the warm store %s: %w", warmPath, err)
+			}
+			if holds != "" {
+				return nil, topologyRefusal("the store %s records a single-store layout, but it also holds %s, which only "+
+					"the cold store of a two-store database holds: it is a cold store that an earlier start opened as the warm store "+
+					"(%s set to the cold store's directory), and history written by that start may not be stored the way the cold "+
+					"store's encoding reads it. Restore the pair from a backup taken before that start. Nothing was written to it",
+					warmPath, holds, homeVariable)
+			}
 			if config.Cold != nil {
 				return nil, refuseSplit(config, warmPath, false)
 			}
@@ -445,7 +463,19 @@ func openManaged(config *DriverConfig, warm *tmdb.GoLevelDB) (*Driver, error) {
 		}
 	}
 
-	// No topology record. KTD13: "fresh" means the warm store has no keys at
+	// No topology record. Before anything is written, and before it is judged
+	// new or legacy: a store holding a record that only a cold store holds is
+	// a cold store opened as the warm path. Adopting it as a legacy single
+	// store would write state and unenveloped history into it.
+	holds, err := coldOnlyRecord(warm)
+	if err != nil {
+		return nil, fmt.Errorf("cannot inspect the warm store %s: %w", warmPath, err)
+	}
+	if holds != "" {
+		return nil, refuseColdAsWarm(config, warmPath, holds)
+	}
+
+	// KTD13: "fresh" means the warm store has no keys at
 	// all. A warm store that has keys but no record was written by a binary
 	// that did not record topology, and that binary only ever wrote a single
 	// store.
@@ -513,6 +543,53 @@ func adoptLegacy(config *DriverConfig, d *Driver, warmPath string) (*Driver, err
 	}
 	d.topology = &t
 	return d, nil
+}
+
+// refuseColdAsWarm refuses a cold store found where the warm store should be:
+// MANTLEMINT_HOME pointing at the cold store's directory, with
+// MANTLEMINT_COLD_DIR unset or naming another directory -- the two swapped
+// among them.
+func refuseColdAsWarm(config *DriverConfig, warmPath, holds string) error {
+	cold := "is not set"
+	if config.Cold != nil {
+		cold = "is " + config.Cold.Dir
+	}
+	return topologyRefusal("the store %s (%s=%s) holds %s and no warm topology record: it is the cold store of a two-store "+
+		"database, opened as the warm store (%s %s). Set %s to the directory that holds the warm store and %s to the one "+
+		"that holds this cold store. Nothing was written to either store",
+		warmPath, homeVariable, config.Dir, holds, coldDirVariable, cold, homeVariable, coldDirVariable)
+}
+
+// coldOnlyRecord names a record in db that only the cold store of a two-store
+// database holds -- its identity, a dictionary, the cold watermark -- or
+// returns "" when there is none. It seeks each key once; it does not scan.
+func coldOnlyRecord(db tmdb.DB) (string, error) {
+	if has, err := db.Has(coldIdentityKey); err != nil || has {
+		return "a cold identity record", err
+	}
+	if has, err := hasKeyWithPrefix(db, coldDictionaryPrefix); err != nil || has {
+		return "a cold dictionary", err
+	}
+	if has, err := db.Has(watermarkKey); err != nil || has {
+		return "a cold watermark", err
+	}
+	return "", nil
+}
+
+// warmOnlyRecord names a record in db that a cold store never holds -- the
+// warm topology record, a current value ([0]), an iterator index entry ([1])
+// -- or returns "" when there is none. It seeks each key or prefix once.
+func warmOnlyRecord(db tmdb.DB) (string, error) {
+	if has, err := db.Has(warmTopologyKey); err != nil || has {
+		return "a warm topology record", err
+	}
+	if has, err := hasKeyWithPrefix(db, cCurrentDataPrefix); err != nil || has {
+		return "current state ([0] records)", err
+	}
+	if has, err := hasKeyWithPrefix(db, cKeysForIteratorPrefix); err != nil || has {
+		return "an iterator index ([1] records)", err
+	}
+	return "", nil
 }
 
 func refuseSplit(config *DriverConfig, warmPath string, legacy bool) error {
@@ -583,6 +660,17 @@ func openColdOfTiered(config *DriverConfig, d *Driver, warmPath string, t Topolo
 // interrupted, which it completes in t and in the warm store; see
 // interruptedRegistration.
 func verifyColdAgainst(d *Driver, warmPath string, t *Topology) error {
+	// A cold store holding a warm-only record was opened as a warm store by
+	// an earlier, misconfigured start, which may have written history into it
+	// that the cold encoding would misread.
+	holds, err := warmOnlyRecord(d.cold)
+	if err != nil {
+		return fmt.Errorf("cannot inspect the cold store %s: %w", d.coldPath, err)
+	}
+	if holds != "" {
+		return refuseDamagedCold(d.coldPath, holds)
+	}
+
 	raw, err := d.cold.Get(coldIdentityKey)
 	if err != nil {
 		return fmt.Errorf("cannot read the identity of the cold store %s: %w", d.coldPath, err)
@@ -621,6 +709,15 @@ func verifyColdAgainst(d *Driver, warmPath string, t *Topology) error {
 		*t = next
 	}
 	return checkRegistriesAgree(warmPath, t.Dictionaries, d.coldPath, dicts)
+}
+
+// refuseDamagedCold refuses a cold store holding a record that only a warm
+// store holds.
+func refuseDamagedCold(coldPath, holds string) error {
+	return topologyRefusal("the cold store %s holds %s, which a cold store never holds: an earlier start opened it as "+
+		"the warm store (%s set to the cold store's directory), and history written by that start may not be stored the way "+
+		"the cold store's encoding reads it. Restore the pair from a backup taken before that start",
+		coldPath, holds, homeVariable)
 }
 
 // interruptedRegistration finds the dictionary a crash left in the cold store
