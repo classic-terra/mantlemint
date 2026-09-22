@@ -9,9 +9,15 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"github.com/tendermint/tendermint/crypto/ed25519"
+	"github.com/tendermint/tendermint/state"
 	tendermint "github.com/tendermint/tendermint/types"
 	tmdb "github.com/tendermint/tm-db"
 	blockFeeder "github.com/terra-money/mantlemint/block_feed"
+	"github.com/terra-money/mantlemint/db/heleveldb"
+	"github.com/terra-money/mantlemint/db/hld"
+	"github.com/terra-money/mantlemint/db/safe_batch"
 	indexerheight "github.com/terra-money/mantlemint/indexer/height"
 )
 
@@ -218,6 +224,223 @@ func TestTheFlushedViewOnlyAdvancesWhenToldTo(t *testing.T) {
 
 	chainData.setLatest(4724002)
 	assert.Equal(t, int64(4724002), chainData.LatestHeight())
+}
+
+// validatorChain is the storage stack sync.go builds -- the heleveldb driver,
+// the height-limited layer, and the safe batch on top -- with tendermint state
+// written through it one block at a time, the way the sync loop writes it.
+//
+// Validator sets change twice: the updates decided in block 104 take effect at
+// 106, and those decided in block 109 at 111. Every other height stores only a
+// LastHeightChanged pointer, so LoadValidators takes its fallback path there.
+type validatorChain struct {
+	t         *testing.T
+	driver    *heleveldb.Driver
+	hldb      *hld.HeightLimitedDB
+	batched   safe_batch.SafeBatchDBCloser
+	store     state.Store
+	chainData *flushedChainData
+	sets      [3]*tendermint.ValidatorSet
+}
+
+const validatorChainInitialHeight = 100
+
+func newValidatorChain(t *testing.T) *validatorChain {
+	driver, err := heleveldb.NewLevelDBDriver(&heleveldb.DriverConfig{
+		Name: "test",
+		Dir:  t.TempDir(),
+		Mode: heleveldb.DriverModeKeySuffixDesc,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = driver.Close() })
+
+	hldb := hld.ApplyHeightLimitedDB(driver, &hld.HeightLimitedDBConfig{})
+	batched := safe_batch.NewSafeBatchDB(hldb).(safe_batch.SafeBatchDBCloser)
+
+	c := &validatorChain{
+		t:         t,
+		driver:    driver,
+		hldb:      hldb,
+		batched:   batched,
+		store:     state.NewStore(batched),
+		chainData: &flushedChainData{hldb: hldb},
+	}
+	for i := range c.sets {
+		var validators []*tendermint.Validator
+		for j := 0; j <= i+1; j++ {
+			validators = append(validators, tendermint.NewValidator(ed25519.GenPrivKey().PubKey(), int64(10+j)))
+		}
+		c.sets[i] = tendermint.NewValidatorSet(validators)
+	}
+
+	return c
+}
+
+// setAt is the validator set that signs height.
+func (c *validatorChain) setAt(height int64) *tendermint.ValidatorSet {
+	switch {
+	case height < 106:
+		return c.sets[0]
+	case height < 111:
+		return c.sets[1]
+	default:
+		return c.sets[2]
+	}
+}
+
+func (c *validatorChain) lastChangedAt(height int64) int64 {
+	switch {
+	case height < 106:
+		return validatorChainInitialHeight
+	case height < 111:
+		return 106
+	default:
+		return 111
+	}
+}
+
+// write saves state inside one batch at writeHeight and flushes it, exactly
+// as the sync loop brackets Inject. It does not advance the flushed height.
+func (c *validatorChain) write(writeHeight int64, st state.State) {
+	c.hldb.SetWriteHeight(writeHeight)
+	c.batched.Open()
+	require.NoError(c.t, c.store.Save(st))
+	rollback, err := c.batched.Flush()
+	require.NoError(c.t, err)
+	if rollback != nil {
+		require.NoError(c.t, rollback.Close())
+	}
+	c.hldb.ClearWriteHeight()
+}
+
+// genesis writes the genesis state at the initial height, and leaves the
+// flushed height where mantlemint reports it for a database that has applied
+// no block: one below the initial height.
+func (c *validatorChain) genesis() {
+	c.write(validatorChainInitialHeight, state.State{
+		InitialHeight:                    validatorChainInitialHeight,
+		LastValidators:                   tendermint.NewValidatorSet(nil),
+		Validators:                       c.setAt(validatorChainInitialHeight),
+		NextValidators:                   c.setAt(validatorChainInitialHeight + 1),
+		LastHeightValidatorsChanged:      validatorChainInitialHeight,
+		ConsensusParams:                  *tendermint.DefaultConsensusParams(),
+		LastHeightConsensusParamsChanged: validatorChainInitialHeight,
+	})
+	c.chainData.setLatest(validatorChainInitialHeight - 1)
+}
+
+// flush writes the state after block height, whose NextValidators sign
+// height+2, without advancing the flushed height.
+func (c *validatorChain) flush(height int64) {
+	c.write(height, state.State{
+		InitialHeight:                    validatorChainInitialHeight,
+		LastBlockHeight:                  height,
+		LastValidators:                   c.setAt(height),
+		Validators:                       c.setAt(height + 1),
+		NextValidators:                   c.setAt(height + 2),
+		LastHeightValidatorsChanged:      c.lastChangedAt(height + 2),
+		ConsensusParams:                  *tendermint.DefaultConsensusParams(),
+		LastHeightConsensusParamsChanged: validatorChainInitialHeight,
+	})
+}
+
+func (c *validatorChain) apply(height int64) {
+	c.flush(height)
+	c.chainData.setLatest(height)
+}
+
+// fenced is the read Validators used to make: a view branched at the flushed
+// height.
+func (c *validatorChain) fenced(height int64) (*tendermint.ValidatorSet, error) {
+	view := c.hldb.BranchHeightLimitedDB(c.chainData.LatestHeight())
+
+	return state.NewStore(view).LoadValidators(height)
+}
+
+// Reading at the tip is only a substitute for the fenced view if the two agree
+// on every height the feed can be asked to verify. They are compared after
+// every block, at every height up to the flushed one, across both validator
+// set changes -- and the tip read issues no history read while doing it.
+func TestValidatorsAtTheTipMatchTheFencedViewAtEveryFlushedHeight(t *testing.T) {
+	c := newValidatorChain(t)
+	c.genesis()
+
+	for latest := int64(validatorChainInitialHeight); latest <= 115; latest++ {
+		c.apply(latest)
+
+		for height := int64(validatorChainInitialHeight); height <= latest; height++ {
+			historyBefore, validatorBefore := c.driver.HistoryReads(), c.chainData.ValidatorReads()
+
+			atTip, err := c.chainData.Validators(height)
+			require.NoError(t, err, "tip read of height %d at latest %d", height, latest)
+
+			assert.Equal(t, historyBefore, c.driver.HistoryReads(),
+				"the tip read of height %d issued a history read", height)
+			assert.Greater(t, c.chainData.ValidatorReads(), validatorBefore,
+				"the tip read of height %d was not counted as a validator read", height)
+
+			fenced, err := c.fenced(height)
+			require.NoError(t, err, "fenced read of height %d at latest %d", height, latest)
+
+			require.Equal(t, fenced, atTip, "height %d at latest %d", height, latest)
+			require.Equal(t, c.setAt(height).Hash(), atTip.Hash(), "height %d signed by the wrong set", height)
+		}
+	}
+}
+
+// Between a block's flush and setLatest, the tip already holds the block's
+// records and the fenced view does not. Both serve the height the lockstep
+// gate allows next; the tip additionally serves the one after, which the gate
+// never asks for until setLatest has run.
+//
+// The first window is the one right after genesis, where it is not merely a
+// head start: genesis records are written at the initial height while the
+// flushed height sits one below it, so the fenced view cannot serve the
+// chain's first block at all.
+func TestTheTipServesTheNextBlockBeforeTheFlushedHeightAdvances(t *testing.T) {
+	c := newValidatorChain(t)
+	c.genesis()
+
+	first := int64(validatorChainInitialHeight)
+	require.Equal(t, first-1, c.chainData.LatestHeight())
+
+	atTip, err := c.chainData.Validators(first)
+	require.NoError(t, err)
+	assert.Equal(t, c.setAt(first).Hash(), atTip.Hash())
+
+	_, err = c.fenced(first)
+	assert.ErrorAs(t, err, &state.ErrNoValSetForHeight{},
+		"the fenced view hides genesis, which is written above the flushed height")
+
+	for height := first; height < 104; height++ {
+		c.apply(height)
+	}
+
+	// Block 104 decides the change that takes effect at 106.
+	c.flush(104)
+	require.Equal(t, int64(103), c.chainData.LatestHeight())
+
+	atTip, err = c.chainData.Validators(105)
+	require.NoError(t, err)
+	assert.Equal(t, c.setAt(105).Hash(), atTip.Hash())
+
+	fenced, err := c.fenced(105)
+	require.NoError(t, err, "105's record was written by block 103, which is flushed")
+	assert.Equal(t, fenced, atTip)
+
+	atTip, err = c.chainData.Validators(106)
+	require.NoError(t, err)
+	assert.Equal(t, c.sets[1].Hash(), atTip.Hash(), "the tip already holds block 104's change")
+
+	_, err = c.fenced(106)
+	assert.ErrorAs(t, err, &state.ErrNoValSetForHeight{},
+		"the fenced view does not see block 104 until setLatest")
+
+	c.chainData.setLatest(104)
+
+	fenced, err = c.fenced(106)
+	require.NoError(t, err)
+	assert.Equal(t, fenced, atTip)
 }
 
 // --- exit codes -------------------------------------------------------------

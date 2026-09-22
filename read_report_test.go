@@ -54,9 +54,9 @@ func TestANilReportIsIgnored(t *testing.T) {
 	assert.NotPanics(t, func() { r.blockApplied(1) })
 }
 
-// Verification's reads reach the driver as history reads, and they are also
-// counted on their own, so the report can split them out. A history read made
-// elsewhere must not be attributed to verification.
+// Verification's reads are counted on their own, so the report can split them
+// out. They are made at the tip, so none of them is a history read, and a
+// history read made elsewhere must not be attributed to verification.
 func TestValidatorReadsAreCountedApartFromOtherHistoryReads(t *testing.T) {
 	driver, err := heleveldb.NewLevelDBDriver(&heleveldb.DriverConfig{
 		Name: "test",
@@ -75,16 +75,16 @@ func TestValidatorReadsAreCountedApartFromOtherHistoryReads(t *testing.T) {
 
 	validatorReads := chainData.ValidatorReads()
 	require.NotZero(t, validatorReads)
-	assert.Equal(t, validatorReads, driver.HistoryReads(),
-		"every verification read is branched at a non-zero height, so each is a history read")
+	assert.Zero(t, driver.HistoryReads(),
+		"verification reads at the tip, so none of its reads is a history read")
 
 	_, err = hldb.BranchHeightLimitedDB(4724001).Get([]byte("elsewhere"))
 	require.NoError(t, err)
 
 	assert.Equal(t, validatorReads, chainData.ValidatorReads())
-	assert.Equal(t, validatorReads+1, driver.HistoryReads())
+	assert.Equal(t, uint64(1), driver.HistoryReads())
 
 	counts := sampleReadCounts(driver, chainData)
 	assert.Equal(t, validatorReads, counts.validator)
-	assert.Equal(t, validatorReads+1, counts.history)
+	assert.Equal(t, uint64(1), counts.history)
 }

@@ -489,8 +489,8 @@ func feedDeath(feed blockFeeder.BlockFeed) <-chan struct{} {
 }
 
 // flushedChainData is the validator source the p2p feed verifies commits
-// against. It reads through a view branched at the last fully written height,
-// so a block being applied concurrently is never visible.
+// against. It reads validators at the tip, and it tracks the last fully
+// written height separately, for the feed's lockstep gate.
 type flushedChainData struct {
 	hldb   *hld.HeightLimitedDB
 	latest atomic.Int64
@@ -513,10 +513,33 @@ func (c *flushedChainData) ValidatorReads() uint64 {
 	return c.validatorReads.Load()
 }
 
+// Validators reads at height 0, the current-value records, rather than through
+// a view branched at LatestHeight. The unbranched read goes straight from
+// HeightLimitedDB to Driver.Get, which serves it from the [0] prefix of the
+// goleveldb session. It does not pass through SafeBatchDB, and it never sees
+// the batch a concurrent Inject is filling: [0] is written only when a block's
+// batch is flushed, in one WriteSync, so it moves one whole block at a time and
+// a block being applied is not visible until its flush has landed.
+//
+// That is the same isolation the branched view gave, without its cost. A read
+// at a non-zero height is a history read, one per key per block; once history
+// moves to a cold tier, that tier commits before the warm one, and a branched
+// read could see a block's cold records before its warm ones -- the fence would
+// itself become the torn read.
+//
+// Tendermint 0.34 keeps one validators record per height and mantlemint never
+// prunes them, so every height up to LatestHeight reads the same record either
+// way. The tip may be one flushed block ahead of LatestHeight, which only means
+// the next block's records are readable a little early. What bounds the heights
+// the feed verifies is its lockstep gate on LatestHeight, not this read.
+//
+// The view is branched at hld.LatestHeight, which is 0, rather than using the
+// shared HeightLimitedDB directly, so the read stays at the tip even if
+// something ever sets the shared instance's read height.
 func (c *flushedChainData) Validators(height int64) (*tendermint.ValidatorSet, error) {
-	view := c.hldb.BranchHeightLimitedDB(c.LatestHeight())
+	tip := c.hldb.BranchHeightLimitedDB(hld.LatestHeight)
 
-	return state.NewStore(countingDB{DB: view, reads: &c.validatorReads}).LoadValidators(height)
+	return state.NewStore(countingDB{DB: tip, reads: &c.validatorReads}).LoadValidators(height)
 }
 
 // newBlockFeed builds the configured block source. It returns the feed, a
