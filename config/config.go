@@ -42,6 +42,11 @@ type Config struct {
 	// store under MANTLEMINT_HOME, exactly as before the split.
 	ColdDir string
 
+	// ColdInitDict is the path of a zstd dictionary that a new two-store
+	// database registers when it is created, so that history is compressed
+	// from the first write. It is refused for any other database.
+	ColdInitDict string
+
 	// BlockSource selects where blocks come from: BlockSourceRPC or
 	// BlockSourceP2P.
 	BlockSource string
@@ -115,6 +120,10 @@ func NewConfig() (Config, error) {
 		// ColdDir moves history onto its own store, and is meant for a
 		// different device. Unset keeps one store.
 		ColdDir: getOptionalEnv("MANTLEMINT_COLD_DIR"),
+
+		// ColdInitDict is only read when a new two-store database is
+		// created; the database refuses it on every other start.
+		ColdInitDict: getOptionalEnv("MANTLEMINT_COLD_INIT_DICT"),
 
 		// DisableSync sets a flag where if true mantlemint won't accept any blocks (usually for debugging)
 		DisableSync: func() bool {
@@ -214,6 +223,14 @@ func (cfg Config) validate() error {
 				"Point MANTLEMINT_COLD_DIR at a directory on the history device, or unset it to keep a single store",
 				cfg.ColdDir, cold, cfg.Home)
 		}
+	}
+
+	if cfg.ColdInitDict != "" && cfg.ColdDir == "" {
+		// A dictionary compresses the cold store's history; a single store
+		// has none, and would otherwise ignore the setting in silence.
+		return fmt.Errorf("MANTLEMINT_COLD_INIT_DICT=%s is set, but MANTLEMINT_COLD_DIR is not: a dictionary compresses the cold store, "+
+			"and a single store has none. Set MANTLEMINT_COLD_DIR to create a new two-store database, or unset MANTLEMINT_COLD_INIT_DICT",
+			cfg.ColdInitDict)
 	}
 
 	return nil

@@ -22,8 +22,16 @@ func newTestDriver(t *testing.T) *Driver {
 	return newTestDriverWithMode(t, DriverModeKeySuffixDesc)
 }
 
+// testDriverFactory, when set, opens the driver newTestDriverWithMode returns,
+// so that the characterization tests can be run unchanged against another
+// configuration of the store. See coldenc_test.go.
+var testDriverFactory func(t *testing.T, mode int) *Driver
+
 func newTestDriverWithMode(t *testing.T, mode int) *Driver {
 	t.Helper()
+	if testDriverFactory != nil {
+		return testDriverFactory(t, mode)
+	}
 	d, err := NewLevelDBDriver(&DriverConfig{
 		Name: "test",
 		Dir:  t.TempDir(),
@@ -49,6 +57,11 @@ func forEachMode(t *testing.T, fn func(t *testing.T, d *Driver)) {
 // returns the batch that undoes it.
 func commitAt(t *testing.T, d *Driver, height int64, fn func(b *LevelBatch)) tmdb.Batch {
 	t.Helper()
+	if d.tiered {
+		// A tiered batch writes the cold watermark, which names the block;
+		// the sync loop names it before opening the batch.
+		d.SetFlushIdentity(height, hashOf(height), false)
+	}
 	b := NewLevelDBBatch(height, d)
 	fn(b)
 	rollback := b.RollbackBatch()

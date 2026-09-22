@@ -13,6 +13,14 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	tmdb "github.com/tendermint/tm-db"
+	"github.com/terra-money/mantlemint/db/coldenc/coldenctest"
+)
+
+// dictOne and dictTwo are zstd dictionaries carrying IDs 1 and 2, the only
+// kind of dictionary a database with the enveloped cold encoding registers.
+var (
+	dictOne = coldenctest.Dictionary(1)
+	dictTwo = coldenctest.Dictionary(2)
 )
 
 // managedConfig is the configuration sync.go builds: topology managed, and a
@@ -171,7 +179,7 @@ func TestAFreshTieredInitWritesBothTopologyRecordsAndTheySurviveReopen(t *testin
 	require.True(t, d.Tiered())
 	top := topologyOf(t, d)
 	assert.Equal(t, LayoutTiered, top.Layout)
-	assert.Equal(t, EncodingRaw, top.Encoding)
+	assert.Equal(t, EncodingEnvelopedZstd, top.Encoding)
 	assert.NotEqual(t, RunIdentity{}, top.Identity)
 	assert.Empty(t, top.Dictionaries)
 	require.NoError(t, d.Close())
@@ -188,7 +196,7 @@ func TestAFreshTieredInitWritesBothTopologyRecordsAndTheySurviveReopen(t *testin
 	assert.Equal(t, top, wt)
 	ci, err := decodeColdIdentity([]byte(cold[string(coldIdentityKey)]))
 	require.NoError(t, err)
-	assert.Equal(t, coldIdentity{Identity: top.Identity, Encoding: EncodingRaw}, ci)
+	assert.Equal(t, coldIdentity{Identity: top.Identity, Encoding: EncodingEnvelopedZstd}, ci)
 
 	again := mustOpenManaged(t, dirs.warm, dirs.cold)
 	assert.Equal(t, top, topologyOf(t, again))
@@ -356,7 +364,7 @@ func TestTopologyRecordsAreInvisibleToIterationOfApplicationState(t *testing.T) 
 	t.Run("tiered", func(t *testing.T) {
 		dirs := newTierDirs(t)
 		d := mustOpenManaged(t, dirs.warm, dirs.cold)
-		require.NoError(t, d.AddDictionary(1, []byte("dictionary one")))
+		require.NoError(t, d.AddDictionary(1, dictOne))
 		s := newStack(t, d)
 		s.blocks(1, 2)
 		want := []string{"acct-1", "acct-2", "counter", "tmp-2"}
@@ -524,10 +532,10 @@ func rewriteWarmTopology(t *testing.T, dir string, fn func(top *Topology)) {
 
 func TestWarmAndColdThatDisagreeOnTheEncodingVersionAreRefusedNamingBoth(t *testing.T) {
 	dirs, _ := newTieredDatabase(t)
-	rewriteColdIdentity(t, dirs.cold, func(c *coldIdentity) { c.Encoding = 1 })
+	rewriteColdIdentity(t, dirs.cold, func(c *coldIdentity) { c.Encoding = EncodingRaw })
 
 	_, err := openManagedDriver(t, dirs.warm, dirs.cold)
-	requireRefused(t, err, "records cold encoding version 0 (raw values)", "records version 1", "disagree",
+	requireRefused(t, err, "records cold encoding version 1 (enveloped zstd)", "records version 0 (raw values)", "disagree",
 		tierPath(dirs.warm, "test"), tierPath(dirs.cold, "test"))
 }
 
@@ -665,18 +673,18 @@ func TestTopologyKeysDoNotCollideWithTheWatermark(t *testing.T) {
 func TestTheDictionaryRegistryRoundTripsInBothTiers(t *testing.T) {
 	dirs := newTierDirs(t)
 	d := mustOpenManaged(t, dirs.warm, dirs.cold)
-	require.NoError(t, d.AddDictionary(2, []byte("second")))
-	require.NoError(t, d.AddDictionary(1, []byte("first")))
+	require.NoError(t, d.AddDictionary(2, dictTwo))
+	require.NoError(t, d.AddDictionary(1, dictOne))
 	require.NoError(t, d.Close())
 
-	want := []Dictionary{{ID: 1, Bytes: []byte("first")}, {ID: 2, Bytes: []byte("second")}}
+	want := []Dictionary{{ID: 1, Bytes: dictOne}, {ID: 2, Bytes: dictTwo}}
 	again := mustOpenManaged(t, dirs.warm, dirs.cold)
 	got, err := again.Dictionaries()
 	require.NoError(t, err)
 	assert.Equal(t, want, got)
 	assert.Equal(t, []DictionaryEntry{
-		{ID: 1, Digest: sha256.Sum256([]byte("first"))},
-		{ID: 2, Digest: sha256.Sum256([]byte("second"))},
+		{ID: 1, Digest: sha256.Sum256(dictOne)},
+		{ID: 2, Digest: sha256.Sum256(dictTwo)},
 	}, topologyOf(t, again).Dictionaries)
 	require.NoError(t, again.Close())
 
@@ -703,7 +711,7 @@ func TestADictionaryIsWrittenToTheColdStoreBeforeTheWarmRegistry(t *testing.T) {
 		require.NoError(t, err)
 		warmHadIt = len(top.Dictionaries) > 0
 	})
-	require.Error(t, d.AddDictionary(1, []byte("first")))
+	require.Error(t, d.AddDictionary(1, dictOne))
 	betweenTierWrites = nil
 	assert.True(t, coldHadIt, "the cold store did not hold the dictionary when the warm write was due")
 	assert.False(t, warmHadIt, "the warm store registered the dictionary before the cold store held it")
@@ -718,8 +726,8 @@ func TestDictionaryRegistriesThatDisagreeAreRefusedNamingTheIDs(t *testing.T) {
 	setup := func(t *testing.T) tierDirs {
 		dirs := newTierDirs(t)
 		d := mustOpenManaged(t, dirs.warm, dirs.cold)
-		require.NoError(t, d.AddDictionary(1, []byte("first")))
-		require.NoError(t, d.AddDictionary(2, []byte("second")))
+		require.NoError(t, d.AddDictionary(1, dictOne))
+		require.NoError(t, d.AddDictionary(2, dictTwo))
 		require.NoError(t, d.Close())
 		return dirs
 	}
@@ -748,11 +756,11 @@ func TestDictionaryRegistriesThatDisagreeAreRefusedNamingTheIDs(t *testing.T) {
 func TestADictionaryThatCannotBeRegisteredIsRefused(t *testing.T) {
 	dirs := newTierDirs(t)
 	d := mustOpenManaged(t, dirs.warm, dirs.cold)
-	require.NoError(t, d.AddDictionary(1, []byte("first")))
+	require.NoError(t, d.AddDictionary(1, dictOne))
 
 	assert.Error(t, d.AddDictionary(0, []byte("x")), "ID 0 means no dictionary")
 	assert.Error(t, d.AddDictionary(2, nil), "empty")
-	err := d.AddDictionary(1, []byte("again"))
+	err := d.AddDictionary(1, coldenctest.Dictionary(1))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "already registered")
 

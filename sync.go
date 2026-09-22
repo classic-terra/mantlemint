@@ -432,6 +432,9 @@ func openDatabase(cfg config.Config) (*heleveldb.Driver, error) {
 		Mode:           heleveldb.DriverModeKeySuffixDesc,
 		Binary:         thisBinary(),
 		ManageTopology: true,
+		// The driver registers it only when it creates a new two-store
+		// database, and refuses it on every other open.
+		ColdInitDictionary: cfg.ColdInitDict,
 	}
 	if cfg.ColdDir != "" {
 		driverConfig.Cold = &heleveldb.TierConfig{

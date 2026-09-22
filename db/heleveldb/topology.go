@@ -12,7 +12,9 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/syndtr/goleveldb/leveldb/opt"
 	tmdb "github.com/tendermint/tm-db"
+	"github.com/terra-money/mantlemint/db/coldenc"
 )
 
 // Tier topology says which stores a database is made of, and ties them
@@ -68,6 +70,10 @@ var (
 // names it in its refusals because they are read by an operator who has to
 // know what to change.
 const coldDirVariable = "MANTLEMINT_COLD_DIR"
+
+// coldInitDictionaryVariable is the setting DriverConfig.ColdInitDictionary
+// comes from, named in its refusals for the same reason.
+const coldInitDictionaryVariable = "MANTLEMINT_COLD_INIT_DICT"
 
 // ErrTopology means the stores the driver was asked to open do not form the
 // database their topology records describe, or the records cannot be read.
@@ -127,24 +133,53 @@ type EncodingVersion byte
 
 const (
 	// EncodingRaw stores history values as the height-limited layer writes
-	// them, with no envelope. It is the only version this binary knows.
+	// them, with no envelope. A tiered database created before the cold
+	// encoding existed records it, and keeps being read that way.
 	EncodingRaw EncodingVersion = 0
+
+	// EncodingEnvelopedZstd stores every history value behind an envelope
+	// byte, compressed with the newest registered dictionary when there is
+	// one (db/coldenc). Every other cold record is stored as written.
+	EncodingEnvelopedZstd EncodingVersion = 1
 )
 
-// encodingForNewStores is the version a new database records.
-const encodingForNewStores = EncodingRaw
+// encodingForNewStores is the version a new tiered database records. A single
+// store records EncodingRaw, which is what it is: its history shares the warm
+// store, which the cold encoding never wraps.
+const encodingForNewStores = EncodingEnvelopedZstd
 
 func (v EncodingVersion) known() bool {
-	return v == EncodingRaw
+	return v == EncodingRaw || v == EncodingEnvelopedZstd
 }
 
 func (v EncodingVersion) String() string {
 	switch v {
 	case EncodingRaw:
 		return "0 (raw values)"
+	case EncodingEnvelopedZstd:
+		return "1 (enveloped zstd)"
 	default:
 		return fmt.Sprintf("%d", byte(v))
 	}
+}
+
+// coldEngineCompression is the block compression the cold goleveldb uses under
+// the enveloped encoding. R20 puts compression above the engine, so the engine
+// stores the already compressed values as they are. Whether per-value zstd on
+// era-1's 74-byte values beats goleveldb's own snappy over 4 KiB blocks is not
+// yet measured, so the choice is made here, once, to be trivial to flip.
+// goleveldb records the compression of every block it writes, so a store
+// written under either setting reads under the other.
+const coldEngineCompression = opt.NoCompression
+
+// coldEngineOptions are the options the cold goleveldb opens with for a store
+// recording encoding v.
+func coldEngineOptions(config *DriverConfig, v EncodingVersion) *opt.Options {
+	o := durableOptions(config.Cold.Options)
+	if v == EncodingEnvelopedZstd {
+		o.Compression = coldEngineCompression
+	}
+	return o
 }
 
 // Topology is what the warm store records about the database.
@@ -381,6 +416,9 @@ func openManaged(config *DriverConfig, warm *tmdb.GoLevelDB) (*Driver, error) {
 	}
 
 	if raw != nil {
+		if config.ColdInitDictionary != "" {
+			return nil, refuseInitDictionary(config, fmt.Sprintf("the warm store %s already records its topology", warmPath))
+		}
 		t, err := decodeWarmTopology(raw)
 		if err != nil {
 			return nil, topologyRefusal("the topology record of the warm store %s cannot be read: %v. "+
@@ -410,9 +448,15 @@ func openManaged(config *DriverConfig, warm *tmdb.GoLevelDB) (*Driver, error) {
 		return nil, fmt.Errorf("cannot inspect the warm store %s: %w", warmPath, err)
 	}
 	if !empty {
+		if config.ColdInitDictionary != "" {
+			return nil, refuseInitDictionary(config, fmt.Sprintf("the warm store %s already holds a database", warmPath))
+		}
 		return adoptLegacy(config, d, warmPath)
 	}
 	if config.Cold == nil {
+		if config.ColdInitDictionary != "" {
+			return nil, refuseInitDictionary(config, fmt.Sprintf("%s is not set, so the new database is a single store, which has no cold store", coldDirVariable))
+		}
 		t, err := newTopology(LayoutSingle)
 		if err != nil {
 			return nil, err
@@ -503,7 +547,9 @@ func openColdOfTiered(config *DriverConfig, d *Driver, warmPath string, t Topolo
 			warmPath, t.Identity, coldPath, coldDirVariable, config.Cold.Dir, what, coldDirVariable)
 	}
 
-	opts := durableOptions(config.Cold.Options)
+	// The warm record's encoding picks the engine options. If the cold store
+	// records another, verifyColdAgainst refuses the pair below.
+	opts := coldEngineOptions(config, t.Encoding)
 	// A second guard: if the store vanished since it was inspected, fail
 	// rather than create an empty one.
 	opts.ErrorIfMissing = true
@@ -513,7 +559,11 @@ func openColdOfTiered(config *DriverConfig, d *Driver, warmPath string, t Topolo
 	}
 	d.cold, d.tiered, d.coldPath = cold, true, coldPath
 
-	if err := verifyColdAgainst(d, warmPath, t); err != nil {
+	err = verifyColdAgainst(d, warmPath, t)
+	if err == nil {
+		err = d.attachColdEncoding(t.Encoding)
+	}
+	if err != nil {
 		_ = cold.Close()
 		return nil, err
 	}
@@ -574,15 +624,30 @@ func checkKnownEncoding(tier, path string, v EncodingVersion) error {
 		return nil
 	}
 	return topologyRefusal("the %s store %s records cold encoding version %s, which this binary does not know "+
-		"(it knows only version %s). Run a binary that reads encoding version %s",
-		tier, path, v, EncodingRaw, v)
+		"(it knows versions %s and %s). Run a binary that reads encoding version %s",
+		tier, path, v, EncodingRaw, EncodingEnvelopedZstd, v)
 }
 
 // initTiered creates a new tiered database: an empty warm store and a cold
 // path. It writes the cold identity first and the warm topology second. If the
 // process dies in between, the next start finds an empty warm store again, and
 // a cold store that holds nothing but topology, which it completes.
+//
+// With an initial dictionary configured, the dictionary is checked before
+// anything is created, and written to the cold store after the identity and
+// before the warm topology, which registers it. The warm write stays the one
+// commit point of the init, so the genesis flush that follows, and every block
+// after it, is compressed from the first write.
 func initTiered(config *DriverConfig, d *Driver, warmPath string) (*Driver, error) {
+	var initDict *Dictionary
+	if config.ColdInitDictionary != "" {
+		dict, err := loadInitDictionary(config.ColdInitDictionary)
+		if err != nil {
+			return nil, err
+		}
+		initDict = &dict
+	}
+
 	coldPath := tierPath(config.Cold.Dir, config.Cold.Name)
 	state, err := inspectColdPath(coldPath)
 	if err != nil {
@@ -592,7 +657,11 @@ func initTiered(config *DriverConfig, d *Driver, warmPath string) (*Driver, erro
 		return nil, refuseStranger(config, warmPath, coldPath, "files but no database")
 	}
 
-	opts := durableOptions(config.Cold.Options)
+	// A cold store left behind by a crashed init may record another
+	// encoding than a new one would; initColdTier adopts whichever it
+	// records, and only the compression of blocks written from now on
+	// depends on the guess made here.
+	opts := coldEngineOptions(config, encodingForNewStores)
 	if state == coldPathAbsent {
 		// A second guard: if a store appeared since the path was inspected,
 		// it is not ours to adopt unexamined.
@@ -607,8 +676,14 @@ func initTiered(config *DriverConfig, d *Driver, warmPath string) (*Driver, erro
 	d.cold, d.tiered, d.coldPath = cold, true, coldPath
 
 	t, err := initColdTier(config, d, warmPath)
+	if err == nil && initDict != nil {
+		err = writeInitDictionary(config, d, &t, *initDict)
+	}
 	if err == nil {
 		err = writeWarmTopology(d.session, warmPath, t)
+	}
+	if err == nil {
+		err = d.attachColdEncoding(t.Encoding)
 	}
 	if err != nil {
 		_ = cold.Close()
@@ -721,12 +796,111 @@ func refuseStranger(config *DriverConfig, warmPath, coldPath, holds string) erro
 		warmPath, coldPath, coldDirVariable, config.Cold.Dir, holds, coldDirVariable)
 }
 
+// refuseInitDictionary refuses an initial dictionary configured for anything
+// but the creation of a new two-store database. The dictionary would otherwise
+// be silently ignored, and the operator would believe history is compressed
+// with it.
+func refuseInitDictionary(config *DriverConfig, why string) error {
+	return topologyRefusal("%s=%s is set, but %s. An initial dictionary is registered only when a new two-store database "+
+		"is created, before anything is written to it. Unset %s",
+		coldInitDictionaryVariable, config.ColdInitDictionary, why, coldInitDictionaryVariable)
+}
+
+// loadInitDictionary reads the initial dictionary and checks that it is one:
+// it loads as a zstd dictionary, and carries an ID other than 0. The ID is the
+// one every frame compressed with it will name, so it is also the ID it is
+// registered under.
+func loadInitDictionary(path string) (Dictionary, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return Dictionary{}, topologyRefusal("%s=%s cannot be read: %v", coldInitDictionaryVariable, path, err)
+	}
+	id, err := coldenc.DictionaryID(b)
+	if err != nil {
+		return Dictionary{}, topologyRefusal("%s=%s is not a zstd dictionary: %v", coldInitDictionaryVariable, path, err)
+	}
+	if id == 0 {
+		// klauspost/compress refuses a dictionary with ID 0 itself; the rule
+		// is checked here as well so that it does not rest on the library.
+		return Dictionary{}, topologyRefusal("%s=%s is a zstd dictionary without an ID. Frames compressed with it would "+
+			"not say which dictionary they need; train it with a non-zero dictionary ID", coldInitDictionaryVariable, path)
+	}
+	return Dictionary{ID: id, Bytes: b}, nil
+}
+
+// writeInitDictionary writes the initial dictionary to the cold store and adds
+// it to t, the topology the warm store is about to record. A cold store left by
+// an init that crashed after writing the same dictionary already holds it, and
+// nothing is written again.
+func writeInitDictionary(config *DriverConfig, d *Driver, t *Topology, dict Dictionary) error {
+	if t.Encoding != EncodingEnvelopedZstd {
+		return topologyRefusal("%s=%s is set, but the cold store %s, left by an earlier init that did not finish, records cold "+
+			"encoding version %s, which does not use dictionaries. Unset %s, or move that cold store aside to start again",
+			coldInitDictionaryVariable, config.ColdInitDictionary, d.coldPath, t.Encoding, coldInitDictionaryVariable)
+	}
+	digest := sha256.Sum256(dict.Bytes)
+	for _, e := range t.Dictionaries {
+		if e.ID != dict.ID {
+			continue
+		}
+		if e.Digest == digest {
+			return nil
+		}
+		return topologyRefusal("%s=%s is dictionary %d, but the cold store %s, left by an earlier init that did not finish, "+
+			"already holds a different dictionary %d. Move that cold store aside, or point %s at the dictionary it holds",
+			coldInitDictionaryVariable, config.ColdInitDictionary, dict.ID, d.coldPath, dict.ID, coldInitDictionaryVariable)
+	}
+	if err := d.cold.SetSync(coldDictionaryKey(dict.ID), encodeColdDictionary(dict.Bytes)); err != nil {
+		return fmt.Errorf("cannot write dictionary %d to the cold store %s: %w", dict.ID, d.coldPath, err)
+	}
+	if err := crashPoint("init dictionary"); err != nil {
+		return err
+	}
+	t.Dictionaries = append(t.Dictionaries, DictionaryEntry{ID: dict.ID, Digest: digest})
+	sort.Slice(t.Dictionaries, func(i, j int) bool { return t.Dictionaries[i].ID < t.Dictionaries[j].ID })
+	return nil
+}
+
+// attachColdEncoding puts the cold encoding between the driver and the cold
+// goleveldb when the store records the enveloped encoding. The dictionaries
+// come from the cold store alone (R40), and have already been checked against
+// the warm registry. The encoding's decoder holds the dictionaries registered
+// at this moment, and no later ones: a dictionary registered while the driver
+// is open is used from the next open on.
+//
+// A store recording the raw encoding is read without the layer, as it was
+// written. A single store never has one: its history shares the warm store.
+func (d *Driver) attachColdEncoding(v EncodingVersion) error {
+	if v != EncodingEnvelopedZstd {
+		return nil
+	}
+	dicts, err := readColdDictionaries(d.cold, d.coldPath)
+	if err != nil {
+		return err
+	}
+	encDicts := make([]coldenc.Dictionary, len(dicts))
+	for i, dict := range dicts {
+		encDicts[i] = coldenc.Dictionary{ID: dict.ID, Bytes: dict.Bytes}
+	}
+	enc, err := coldenc.New(d.cold, encDicts)
+	if err != nil {
+		return topologyRefusal("the cold store %s cannot be decoded: %v. Every value compressed with that dictionary "+
+			"would be unreadable; restore the cold store's dictionaries from the run that wrote them", d.coldPath, err)
+	}
+	d.cold = enc
+	return nil
+}
+
 func newTopology(layout Layout) (Topology, error) {
 	id, err := newRunIdentity()
 	if err != nil {
 		return Topology{}, err
 	}
-	return Topology{Layout: layout, Identity: id, Encoding: encodingForNewStores}, nil
+	encoding := encodingForNewStores
+	if layout == LayoutSingle {
+		encoding = EncodingRaw
+	}
+	return Topology{Layout: layout, Identity: id, Encoding: encoding}, nil
 }
 
 func writeWarmTopology(warm tmdb.DB, warmPath string, t Topology) error {
@@ -910,8 +1084,13 @@ func (d *Driver) Topology() (Topology, bool) {
 // AddDictionary registers a dictionary for the cold encoding under id. It
 // writes the dictionary to the cold store first and the registry to the warm
 // store second, both with SetSync, so the warm store never registers a
-// dictionary the cold store does not hold. It stores the bytes as given;
-// whether they are a usable dictionary is for the encoding to judge.
+// dictionary the cold store does not hold. Under the enveloped encoding the
+// bytes must load as a zstd dictionary carrying id in its header; under the
+// raw encoding they are stored as given.
+//
+// The open driver keeps encoding with the dictionaries it opened with: the
+// new one is used from the next open, which is why dictionaries are registered
+// on a stopped node.
 //
 // A crash between the two writes leaves a dictionary in the cold store that
 // the warm store does not register, and the next open refuses the pair.
@@ -941,6 +1120,18 @@ func (d *Driver) AddDictionary(id uint32, dict []byte) error {
 	}
 	if existing != nil {
 		return fmt.Errorf("cannot register dictionary %d: the cold store %s already holds a dictionary with that ID", id, d.coldPath)
+	}
+	if d.topology.Encoding == EncodingEnvelopedZstd {
+		// A dictionary the encoding cannot load would stop the next open, and
+		// one registered under another ID than its own would never be named
+		// by a frame.
+		embedded, err := coldenc.DictionaryID(dict)
+		if err != nil {
+			return fmt.Errorf("cannot register dictionary %d: it is not a zstd dictionary: %v", id, err)
+		}
+		if embedded != id {
+			return fmt.Errorf("cannot register dictionary %d: it carries ID %d in its own header, and a dictionary is registered under its own ID", id, embedded)
+		}
 	}
 
 	next := d.topology.clone()

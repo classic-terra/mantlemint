@@ -310,3 +310,30 @@ func TestAColdDirectoryWhoseStoreIsNotYetCreatedIsAccepted(t *testing.T) {
 
 	assert.NoError(t, err)
 }
+
+func TestAnInitialColdDictionaryIsRead(t *testing.T) {
+	setMandatory(t, t.TempDir())
+	t.Setenv("BLOCK_SOURCE", "p2p")
+	t.Setenv("P2P_PERSISTENT_PEERS", "abc@1.2.3.4:26656")
+	t.Setenv("MANTLEMINT_COLD_DIR", t.TempDir())
+	t.Setenv("MANTLEMINT_COLD_INIT_DICT", "/lab/era1.dict")
+
+	cfg, err := NewConfig()
+
+	assert.NoError(t, err)
+	assert.Equal(t, "/lab/era1.dict", cfg.ColdInitDict)
+}
+
+func TestAnInitialColdDictionaryWithoutAColdDirectoryIsRefusedNamingBoth(t *testing.T) {
+	setMandatory(t, t.TempDir())
+	t.Setenv("BLOCK_SOURCE", "p2p")
+	t.Setenv("P2P_PERSISTENT_PEERS", "abc@1.2.3.4:26656")
+	t.Setenv("MANTLEMINT_COLD_DIR", "")
+	t.Setenv("MANTLEMINT_COLD_INIT_DICT", "/lab/era1.dict")
+
+	_, err := NewConfig()
+
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "MANTLEMINT_COLD_INIT_DICT=/lab/era1.dict")
+	assert.Contains(t, err.Error(), "MANTLEMINT_COLD_DIR")
+}

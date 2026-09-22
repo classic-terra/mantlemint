@@ -31,6 +31,12 @@ type DriverConfig struct {
 	// how the characterization tests keep seeing the store byte for byte as
 	// the single-store binary wrote it.
 	ManageTopology bool
+
+	// ColdInitDictionary is the path of a zstd dictionary to register when,
+	// and only when, the driver creates a new two-store database, so that
+	// history is compressed from the first write. It must be empty for any
+	// other open, which refuses it; see refuseInitDictionary.
+	ColdInitDictionary string
 }
 
 // TierConfig locates one store: <Dir>/<Name>.db.

@@ -11,6 +11,7 @@ import (
 	"github.com/syndtr/goleveldb/leveldb/filter"
 	"github.com/syndtr/goleveldb/leveldb/opt"
 	tmdb "github.com/tendermint/tm-db"
+	"github.com/terra-money/mantlemint/db/coldenc"
 	"github.com/terra-money/mantlemint/db/hld"
 	"github.com/terra-money/mantlemint/lib"
 )
@@ -157,6 +158,10 @@ func durableOptions(o *opt.Options) *opt.Options {
 }
 
 func NewLevelDBDriver(config *DriverConfig) (*Driver, error) {
+	if config.ColdInitDictionary != "" && !config.ManageTopology {
+		// Only a driver that records its topology can register a dictionary.
+		return nil, refuseInitDictionary(config, "the driver does not manage the database's topology")
+	}
 	var ldb *tmdb.GoLevelDB
 	var err error
 	if config.Options == nil && config.Cold == nil {
@@ -250,13 +255,15 @@ func (d *Driver) readHistory(maxHeight int64, key []byte) (value []byte, found b
 	d.historyReads.Add(1)
 
 	// tmdb.Iterator.Value returns no error, so a layer beneath the driver that
-	// fails to produce a value (a decoder, say) can only panic. It panics with
-	// an ErrHistoryRead, which is turned back into an error here. Any other
-	// panic is not ours to interpret and is raised again.
+	// fails to produce a value can only panic. The cold encoding panics with a
+	// coldenc.ErrDecode, and any other layer with an ErrHistoryRead; either is
+	// turned back into an error here, and always an ErrHistoryRead, carrying
+	// the key and height. Any other panic is not ours to interpret and is
+	// raised again.
 	defer func() {
 		if r := recover(); r != nil {
-			if rerr, ok := r.(error); ok && errors.Is(rerr, ErrHistoryRead) {
-				value, found, err = nil, false, rerr
+			if rerr, ok := r.(error); ok && (errors.Is(rerr, ErrHistoryRead) || errors.Is(rerr, coldenc.ErrDecode)) {
+				value, found, err = nil, false, newHistoryReadError(maxHeight, key, rerr)
 				return
 			}
 			panic(r)
