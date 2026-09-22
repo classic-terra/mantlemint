@@ -1,7 +1,7 @@
-# Genesis sync, era 1: terra core v0.5.x
+# Genesis sync, era 1: terra core v0.5.5-oracle
 
 This branch builds the first of several era binaries. Each one executes the
-range of columbus-5 history that its core generation actually ran, fetching
+range of columbus-5 history that its core version actually ran, fetching
 blocks from the p2p network itself and keeping every block it applies. This one
 starts at the chain's own first block, 4,724,001, and halts when it reaches a
 block it cannot apply — which is what an era boundary looks like from inside.
@@ -9,6 +9,50 @@ block it cannot apply — which is what an era boundary looks like from inside.
 The goal is not the archive. It is the ability to serve commitment proofs for
 historical heights, which requires an unbroken IAVL build from genesis. That is
 a later run; this one produces the state and the block archive it will read.
+
+## Which binary is which era
+
+An era is the exact set of versions that executed a range of heights: terra
+core, and the cosmos-sdk, tendermint, wasmvm and ibc-go it linked. Not a
+major version. The branch this one came from was labelled "v0.5.x" and linked
+classic-core v0.5.22 with its 2022 dependencies; from genesis it diverged
+at block 4,724,493, about two hours into columbus-5.
+
+This branch pins what columbus-5 launched with. The official validator
+instructions (terra-money/classic-mainnet wiki, "Columbus-5 Upgrade
+Instructions") say `git checkout v0.5.5-oracle`, with genesis time
+2021-09-30T10:00:41Z -- the genesis document's own. That release links:
+
+| module | version |
+| --- | --- |
+| terra core | v0.5.5-oracle (classic-core) |
+| cosmos-sdk | terra-money/cosmos-sdk v0.44.0 |
+| tendermint | terra-money/tendermint v0.34.12 |
+| wasmvm | v0.16.0 |
+| ibc-go | v1.1.0 |
+
+Branches are named `era/<core version>`, tags `era-<core version>/<n>`, and
+binaries `mantlemint-<core version>-<commit>`. The Makefile reads the core and
+wasmvm versions from go.mod; nothing states them by hand.
+
+The binary reads the same from its own build: the first log line carries
+`era=` and every linked era module, and cannot disagree with what was linked.
+
+### The era ledger
+
+The database records which binary applied which heights. A segment opens at
+the first block a binary applies after a different one (or none) applied the
+block before, and is written in that block's batch: it commits with the block
+and a rollback takes it away. The binary that wrote genesis is recorded too.
+With the node stopped:
+
+```sh
+mantlemint era-ledger            # table
+mantlemint era-ledger -json      # for tooling
+```
+
+This is the record of which versions have to be applied at which heights. It
+travels with the database, so it is as true as the state it describes.
 
 ---
 
@@ -34,8 +78,12 @@ machine with less will be OOM-killed partway through and leave nothing usable.
 `initial_height: 4724001`. It is public. The binary logs its SHA-1 at startup;
 record it.
 
-**An `app.toml` must exist** at `$MANTLEMINT_HOME/config/app.toml`, even an
-empty one. The configuration loader treats a missing file as an error.
+**An `app.toml` must exist** at `$MANTLEMINT_HOME/config/app.toml`, and it
+must not be empty. The configuration loader refuses a missing file, and an
+empty one gets as far as the API server and then panics: the SDK's
+`config.GetConfig` asserts `telemetry.global-labels` is a list, and the
+server needs `api.address`. Use the SDK's default, as `WriteConfigFile`
+writes it, with `api.address` set to where the LCD should listen.
 
 ---
 
@@ -264,6 +312,7 @@ mantlemint's own rollback layer moves it by about 5%.
 | 2 | **the process crashed** — a Go panic or a fatal runtime error, such as running out of memory | handle exactly like 5. Do not swap binaries. Read the panic at the end of the log, fix what caused it, restart this binary |
 | 3 | the block feed stopped for good | the peer set can no longer serve this height |
 | 4 | a block would not apply, and the previous block was rolled back cleanly | most likely an era boundary — swap in the next era binary |
+| 6 | **divergence** — the next block's header disagrees with what this binary computed (`LastResultsHash`, `ValidatorsHash`, `NextValidatorsHash` or `ConsensusHash`); the block before was rolled back | at a known upgrade height, this is the era boundary: swap in the next era binary. At any other height this binary executes some earlier block differently from the chain, and a later binary will not fix it: find out which, starting from the era ledger |
 | 5 | **storage fault** — a store could not be written (history, state or block archive), a rollback failed, or at startup the stores do not agree on how far the sync got | do not swap binaries. Read the message: it names the step, the heights and what to do. Fix the fault, then restart this same binary |
 
 **The value of "a block would not apply" changed from 2 to 4.** Any
@@ -278,9 +327,11 @@ block wrote. (Status 2 before anything is logged can also be a command line
 A process killed by the kernel's OOM killer does not exit with any of these:
 the shell reports 137 (128 + SIGKILL). Treat it like 2.
 
-Code 4 is the expected ending of a successful era run. The binary stops at the
-first block whose execution it does not know, rolls the block before it back,
-and exits; the next era's binary takes over on the same database by applying
+Code 4 or 6 is the expected ending of a successful era run. The binary stops
+at the first block whose execution it does not know -- as a block that fails
+to apply (4), or, more often, as a header that disagrees with what it
+computed for the block before (6) -- rolls the block before it back, and
+exits; the next era's binary takes over on the same database by applying
 that rolled-back block again. If the rollback itself fails, the exit is 5,
 not 4, and the message names the block that failed and the heights the
 rollback was moving between: the stores may then be at different heights,
@@ -376,6 +427,8 @@ opinion of us to.
 - **`$MANTLEMINT_HOME/$MANTLEMINT_DB`** — the executed state, and its history
   unless `MANTLEMINT_COLD_DIR` is set.
 - **`$MANTLEMINT_COLD_DIR/$MANTLEMINT_DB`** — the history, when it is set.
+- **the era ledger**, inside the state: which binary applied which heights.
+  `mantlemint era-ledger` prints it.
 - **`$MANTLEMINT_HOME/indexer.db`** — the block archive: every applied block
   with its BlockID, as snappy-compressed JSON. Verified readable by the modern
   (cometbft 0.38) tree, so the later IAVL tree run can replay from it rather

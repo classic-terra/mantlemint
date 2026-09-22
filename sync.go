@@ -12,6 +12,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime/debug"
+	"strings"
 	"sync/atomic"
 	"syscall"
 
@@ -66,7 +67,37 @@ const (
 	exitFeedDied     = 3
 	exitInjectFailed = 4
 	exitStorageFault = 5
+	exitDivergence   = 6
 )
+
+// divergenceChecks are the header fields that commit to what executing the
+// blocks before computed: the results of the previous block's transactions,
+// the validator sets and the consensus parameters. The app hash would be
+// another, but mantlemint runs without a merkle tree and takes it from the
+// header. A block that fails one of these checks means this binary computed
+// something the chain did not.
+var divergenceChecks = []string{
+	"wrong Block.Header.LastResultsHash",
+	"wrong Block.Header.ValidatorsHash",
+	"wrong Block.Header.NextValidatorsHash",
+	"wrong Block.Header.ConsensusHash",
+}
+
+// isDivergence reports whether a failed Inject is a header check against
+// state this binary computed. Tendermint 0.34 returns these as plain
+// formatted errors, so the message is all there is to match.
+func isDivergence(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	for _, check := range divergenceChecks {
+		if strings.Contains(msg, check) {
+			return true
+		}
+	}
+	return false
+}
 
 var errFeedDied = errors.New("the block feed stopped for good")
 
@@ -130,6 +161,8 @@ func syncExitCode(err error) int {
 		return exitOK
 	case errors.Is(err, errFeedDied):
 		return exitFeedDied
+	case errors.As(err, &failed) && failed.step == stepInject && isDivergence(failed.err):
+		return exitDivergence
 	case errors.As(err, &failed) && failed.step == stepInject:
 		return exitInjectFailed
 	default:
@@ -148,6 +181,9 @@ func main() {
 	// command line as the node's.
 	if len(os.Args) > 1 && os.Args[1] == trainDictionaryCommand {
 		os.Exit(trainDictionaryMain(os.Args[2:], os.Stdout, os.Stderr))
+	}
+	if len(os.Args) > 1 && os.Args[1] == eraLedgerCommand {
+		os.Exit(eraLedgerMain(os.Args[2:], os.Stdout, os.Stderr))
 	}
 	os.Exit(run())
 }
@@ -293,10 +329,25 @@ func run() int {
 	ldb.SetFlushIdentity(initialHeight, nil, true)
 	batchedOrigin.Open()
 
+	// Whether any block has committed, read before mm.Init: only a database
+	// with none can have had its genesis written by this binary.
+	noBlockCommitted := mm.GetCurrentHeight() < initialHeight
+
 	// initialize state machine with genesis
 	if initErr := mm.Init(genesisDoc); initErr != nil {
 		log.Printf("[sync] cannot initialise from genesis: %v", initErr)
 		return exitError
+	}
+
+	// The era ledger names the binary that wrote genesis, in the genesis
+	// batch. A database whose blocks predate the ledger gets no genesis
+	// record: who wrote its genesis is not known here.
+	ledger := newEraLedger(batched)
+	if noBlockCommitted {
+		if err := ledger.recordGenesis(initialHeight); err != nil {
+			log.Printf("[sync] storage fault, cannot record genesis in the era ledger: %v", err)
+			return exitStorageFault
+		}
 	}
 
 	// flush to db; this cannot be retried, so a failure ends the process
@@ -397,6 +448,7 @@ func run() int {
 	}
 
 	syncErr := runSyncLoop(ctx, syncLoop{
+		ledger:        ledger,
 		feed:          cBlockFeed,
 		dead:          feedDeath(blockFeed),
 		hldb:          hldb,
@@ -468,6 +520,8 @@ func openDatabase(cfg config.Config) (*heleveldb.Driver, error) {
 // syncLoop is everything the block loop touches. It is a struct so the loop can
 // be exercised without a database, an app, or a network.
 type syncLoop struct {
+	// ledger records which binary applied which heights; see era_ledger.go.
+	ledger        *eraLedger
 	feed          chan *blockFeeder.BlockResult
 	dead          <-chan struct{}
 	hldb          *hld.HeightLimitedDB
@@ -595,6 +649,9 @@ func applyBlock(loop syncLoop, result *blockFeeder.BlockResult, st *loopState) e
 		rollbackErr := st.rollback.WriteSync()
 		st.rollback.Close()
 		st.rollback = nil
+		if loop.ledger != nil {
+			loop.ledger.forget()
+		}
 
 		// A failed rollback is a storage fault, whatever made the block fail.
 		// The state may be at the rolled-back height or below it, and the two
@@ -608,6 +665,13 @@ func applyBlock(loop syncLoop, result *blockFeeder.BlockResult, st *loopState) e
 				height, injectErr, rolledBack, rolledBack-1, rollbackErr)}
 		}
 
+		if isDivergence(injectErr) {
+			return &blockError{step: stepInject, height: height, err: fmt.Errorf(
+				"block %d's header disagrees with what this binary (era %s) computed for block %d. At a known upgrade height that is the era boundary, "+
+					"and the next era's binary resumes by applying block %d again; at any other height this binary executes an earlier block "+
+					"differently from the chain, and a later binary will not fix that. Block %d was rolled back, so the state is at height %d: %w",
+				height, Era, rolledBack, rolledBack, rolledBack, rolledBack-1, injectErr)}
+		}
 		return &blockError{step: stepInject, height: height, err: fmt.Errorf(
 			"block %d would not apply, which at an era boundary means this binary does not know the next upgrade; "+
 				"block %d was rolled back, so the state is at height %d and the next binary starts by applying block %d again: %w",
@@ -618,6 +682,20 @@ func applyBlock(loop syncLoop, result *blockFeeder.BlockResult, st *loopState) e
 	if st.rollback != nil {
 		st.rollback.Close()
 		st.rollback = nil
+	}
+
+	// Opens an era ledger segment when this binary did not apply the block
+	// before. The batch is still open, so the record commits with this
+	// block and a rollback of it takes the record with it.
+	if loop.ledger != nil {
+		opened, ledgerErr := loop.ledger.recordBlock(height)
+		if ledgerErr != nil {
+			return &blockError{step: stepFlush, height: height, err: ledgerErr}
+		}
+		if opened {
+			log.Printf("[sync] era ledger: era %s (version %s, commit %s) applies blocks from height %d",
+				Era, Version, Commit, height)
+		}
 	}
 
 	// The indexer holds the block archive, and it writes before the state
