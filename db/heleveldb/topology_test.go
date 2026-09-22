@@ -717,9 +717,92 @@ func TestADictionaryIsWrittenToTheColdStoreBeforeTheWarmRegistry(t *testing.T) {
 	assert.False(t, warmHadIt, "the warm store registered the dictionary before the cold store held it")
 	require.NoError(t, d.Close())
 
-	// The crash left the tiers disagreeing, which the next start refuses.
-	_, err := openManagedDriver(t, dirs.warm, dirs.cold)
-	requireRefused(t, err, "in the cold store but not registered in the warm store: IDs 1")
+	// The crash left a dictionary the warm store never registered, so no
+	// value was ever compressed with it. The next start completes the
+	// registration, and compresses with it.
+	again := mustOpenManaged(t, dirs.warm, dirs.cold)
+	assert.Equal(t, []DictionaryEntry{{ID: 1, Digest: sha256.Sum256(dictOne)}}, topologyOf(t, again).Dictionaries)
+	s := newStack(t, again)
+	_, err := s.flush(1, nil, true, stateWrites(0, 20, 1<<10))
+	require.NoError(t, err)
+	require.NoError(t, again.Close())
+
+	// The completion is on disk: the start after it finds the stores agreeing.
+	third := mustOpenManaged(t, dirs.warm, dirs.cold)
+	got, err := third.Dictionaries()
+	require.NoError(t, err)
+	assert.Equal(t, []Dictionary{{ID: 1, Bytes: dictOne}}, got)
+	require.NoError(t, third.Close())
+	withStore(t, dirs.cold, func(db *tmdb.GoLevelDB) {
+		history := rawHistory(t, db)
+		require.Len(t, history, 20)
+		for k, v := range history {
+			assert.Equal(t, uint32(1), frameDictionaryID(t, v), "record %x", k)
+		}
+	})
+}
+
+// Only the shape a crash inside AddDictionary leaves is completed: one
+// dictionary above every registered ID, that loads under its own ID, next to
+// registries that otherwise agree. Every other disagreement is still refused,
+// and the warm store is left as it was.
+func TestOnlyAnInterruptedRegistrationIsCompletedAndEveryOtherDisagreementIsRefused(t *testing.T) {
+	setup := func(t *testing.T) tierDirs {
+		dirs := newTierDirs(t)
+		d := mustOpenManaged(t, dirs.warm, dirs.cold)
+		require.NoError(t, d.AddDictionary(2, dictTwo))
+		require.NoError(t, d.Close())
+		return dirs
+	}
+	coldOnly := func(t *testing.T, dirs tierDirs, id uint32, dict []byte) {
+		withStore(t, dirs.cold, func(db *tmdb.GoLevelDB) {
+			require.NoError(t, db.SetSync(coldDictionaryKey(id), encodeColdDictionary(dict)))
+		})
+	}
+	refusedAndUntouched := func(t *testing.T, dirs tierDirs, wants ...string) {
+		before := storeDump(t, dirs.warm)
+		_, err := openManagedDriver(t, dirs.warm, dirs.cold)
+		requireRefused(t, err, wants...)
+		assert.Equal(t, before, storeDump(t, dirs.warm), "a refused open changed the warm store")
+	}
+
+	t.Run("the tail of a registration is completed", func(t *testing.T) {
+		dirs := setup(t)
+		coldOnly(t, dirs, 3, coldenctest.Dictionary(3))
+		d := mustOpenManaged(t, dirs.warm, dirs.cold)
+		ids := []uint32{}
+		for _, e := range topologyOf(t, d).Dictionaries {
+			ids = append(ids, e.ID)
+		}
+		assert.Equal(t, []uint32{2, 3}, ids)
+	})
+	t.Run("a cold-only ID below a registered one", func(t *testing.T) {
+		dirs := setup(t)
+		coldOnly(t, dirs, 1, dictOne)
+		refusedAndUntouched(t, dirs, "in the cold store but not registered in the warm store: IDs 1")
+	})
+	t.Run("two cold-only IDs", func(t *testing.T) {
+		dirs := setup(t)
+		coldOnly(t, dirs, 3, coldenctest.Dictionary(3))
+		coldOnly(t, dirs, 4, coldenctest.Dictionary(4))
+		refusedAndUntouched(t, dirs, "in the cold store but not registered in the warm store: IDs 3, 4")
+	})
+	t.Run("a cold-only record that is not a dictionary", func(t *testing.T) {
+		dirs := setup(t)
+		coldOnly(t, dirs, 3, []byte("not a dictionary"))
+		refusedAndUntouched(t, dirs, "IDs 3")
+	})
+	t.Run("a cold-only dictionary carrying another ID", func(t *testing.T) {
+		dirs := setup(t)
+		coldOnly(t, dirs, 3, coldenctest.Dictionary(5))
+		refusedAndUntouched(t, dirs, "IDs 3")
+	})
+	t.Run("a tail next to another disagreement", func(t *testing.T) {
+		dirs := setup(t)
+		coldOnly(t, dirs, 2, []byte("other"))
+		coldOnly(t, dirs, 3, coldenctest.Dictionary(3))
+		refusedAndUntouched(t, dirs, "registered with different bytes in the two stores: IDs 2", "IDs 3")
+	})
 }
 
 func TestDictionaryRegistriesThatDisagreeAreRefusedNamingTheIDs(t *testing.T) {

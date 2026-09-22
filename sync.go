@@ -143,6 +143,12 @@ func thisBinary() heleveldb.BinaryIdentity {
 }
 
 func main() {
+	// Subcommands run before the node's configuration is read: NewConfig
+	// panics on node variables a subcommand has no use for, and parses the
+	// command line as the node's.
+	if len(os.Args) > 1 && os.Args[1] == trainDictionaryCommand {
+		os.Exit(trainDictionaryMain(os.Args[2:], os.Stdout, os.Stderr))
+	}
 	os.Exit(run())
 }
 

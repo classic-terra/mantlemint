@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"sort"
 	"strings"
@@ -564,7 +565,7 @@ func openColdOfTiered(config *DriverConfig, d *Driver, warmPath string, t Topolo
 	}
 	d.cold, d.tiered, d.coldPath = cold, true, coldPath
 
-	err = verifyColdAgainst(d, warmPath, t)
+	err = verifyColdAgainst(d, warmPath, &t)
 	if err == nil {
 		err = d.attachColdEncoding(t.Encoding)
 	}
@@ -577,8 +578,11 @@ func openColdOfTiered(config *DriverConfig, d *Driver, warmPath string, t Topolo
 }
 
 // verifyColdAgainst checks that the cold store is the one the warm topology
-// describes: the same run, the same encoding, the same dictionaries.
-func verifyColdAgainst(d *Driver, warmPath string, t Topology) error {
+// describes: the same run, the same encoding, the same dictionaries. The one
+// difference it repairs rather than refuses is a registration a crash
+// interrupted, which it completes in t and in the warm store; see
+// interruptedRegistration.
+func verifyColdAgainst(d *Driver, warmPath string, t *Topology) error {
 	raw, err := d.cold.Get(coldIdentityKey)
 	if err != nil {
 		return fmt.Errorf("cannot read the identity of the cold store %s: %w", d.coldPath, err)
@@ -605,7 +609,72 @@ func verifyColdAgainst(d *Driver, warmPath string, t Topology) error {
 	if err != nil {
 		return err
 	}
+	if tail, ok := interruptedRegistration(warmPath, t.Dictionaries, d.coldPath, dicts); ok {
+		next := t.clone()
+		next.Dictionaries = append(next.Dictionaries, DictionaryEntry{ID: tail.ID, Digest: sha256.Sum256(tail.Bytes)})
+		if err := writeWarmTopology(d.session, warmPath, next); err != nil {
+			return fmt.Errorf("cannot complete the registration of dictionary %d: %w", tail.ID, err)
+		}
+		log.Printf("[topology] the cold store %s holds dictionary %d, which the warm store %s did not register: "+
+			"a registration was interrupted between its cold and warm writes. No value was ever compressed with it; "+
+			"it is now registered, and new history is compressed with it", d.coldPath, tail.ID, warmPath)
+		*t = next
+	}
 	return checkRegistriesAgree(warmPath, t.Dictionaries, d.coldPath, dicts)
+}
+
+// interruptedRegistration finds the dictionary a crash left in the cold store
+// between AddDictionary's cold write and its warm one, and reports whether
+// that is the only way the two stores disagree.
+//
+// Completing such a registration is safe, where every other disagreement is
+// not. A dictionary is used to compress only from the open after the warm
+// store registers it, because the encoding loads the dictionaries the stores
+// agree on when the driver opens. So a dictionary the warm store never listed
+// was never loaded, and no value names it: registering it now changes nothing
+// that was written, and only means new values are compressed with it, as its
+// registration intended. Ignoring it instead would leave the two stores
+// disagreeing for good, and refusing it would stop a node over a crash that
+// lost nothing.
+//
+// The shape is exact. Registration adds IDs in ascending order (the newest
+// dictionary has the highest ID, and it is the one the encoder uses), and one
+// registration at a time, so what a crash leaves is one dictionary above every
+// registered ID, that loads as a zstd dictionary carrying its own ID, next to
+// cold and warm copies that otherwise agree byte for byte. A cold-only ID below
+// a registered one, a second one, bytes that are not such a dictionary, or any
+// other difference is not something a crash of this binary leaves behind, and
+// is refused by checkRegistriesAgree.
+func interruptedRegistration(warmPath string, registry []DictionaryEntry, coldPath string, dicts []Dictionary) (Dictionary, bool) {
+	registered := map[uint32]bool{}
+	var highest uint32
+	for _, e := range registry {
+		registered[e.ID] = true
+		if e.ID > highest {
+			highest = e.ID
+		}
+	}
+	var tail []Dictionary
+	var rest []Dictionary
+	for _, dict := range dicts {
+		if registered[dict.ID] {
+			rest = append(rest, dict)
+		} else {
+			tail = append(tail, dict)
+		}
+	}
+	if len(tail) != 1 || tail[0].ID <= highest {
+		return Dictionary{}, false
+	}
+	// CheckLoads refuses bytes whose embedded ID is not the one they are
+	// stored under, as well as bytes that are no dictionary at all.
+	if coldenc.CheckLoads(tail[0].ID, tail[0].Bytes) != nil {
+		return Dictionary{}, false
+	}
+	if checkRegistriesAgree(warmPath, registry, coldPath, rest) != nil {
+		return Dictionary{}, false
+	}
+	return tail[0], true
 }
 
 // checkEncodingsAgree refuses two stores that disagree on the encoding before
@@ -1098,7 +1167,9 @@ func (d *Driver) Topology() (Topology, bool) {
 // on a stopped node.
 //
 // A crash between the two writes leaves a dictionary in the cold store that
-// the warm store does not register, and the next open refuses the pair.
+// the warm store does not register. No value can have been compressed with
+// it, and the next open completes the registration; see
+// interruptedRegistration.
 func (d *Driver) AddDictionary(id uint32, dict []byte) error {
 	d.topologyMu.Lock()
 	defer d.topologyMu.Unlock()

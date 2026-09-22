@@ -123,6 +123,68 @@ database that keeps its history in one store refuses to start with
 or with a cold store from another run. Both refusals happen before any block is
 fetched, exit 1, and name what to change.
 
+### A dictionary for the history store
+
+A two-store database compresses its history with zstd and a trained
+dictionary. **Values written before a dictionary exists stay raw for good**:
+nothing already stored is ever rewritten. So bring a dictionary to the first
+start, not afterwards.
+
+**Producing one.** Train it on a database that already holds era-1 history — a
+lab run is enough — with the node that owns that database stopped:
+
+```sh
+mantlemint train-dictionary -home /lab/mantlemint -db mantlemint -out /data/era-1.dict
+```
+
+Add `-cold-dir` when the lab database has two stores; the history is read from
+there. Export opens the database read-only and writes nothing to it, and it
+never overwrites an existing file. The dictionary carries ID 1 unless `-id`
+says otherwise. Then, for the first start of the production database only:
+
+```sh
+export MANTLEMINT_COLD_INIT_DICT=/data/era-1.dict
+```
+
+It is registered when the two-store database is created, before the genesis
+flush, so history is compressed from the first write. Every later start refuses
+it, naming the variable: unset it once the database exists. The database keeps
+the dictionary itself, in the history store, so the file is not needed again.
+
+**Rotating.** When the data has drifted from what the dictionary was trained
+on, stop the node and, with the node's own variables set:
+
+```sh
+mantlemint train-dictionary
+```
+
+This samples 16,000 values from across the whole history store, trains a
+dictionary, and registers it under the next ID — the history store first, then
+the state store. The node compresses new history with it from its next start.
+Everything written earlier keeps decoding: every stored value names the
+dictionary it was compressed with, and the history store keeps every dictionary
+it was ever given, so it can be read without the state store. `-dict <file>`
+registers a dictionary trained elsewhere instead (zstd's own trainer measured
+about 4% better), under the ID it carries, which must be above every registered
+one. How often era 1 drifts enough to be worth a rotation is not known.
+
+It refuses, exit 1, naming why: a running node (`the mantlemint node must be
+stopped` — the store is locked even for reading), a single store, and a
+two-store database created before history was compressed. A mistyped command
+line exits 2. A crash in the middle of a registration is harmless: the next
+start finds the dictionary in the history store only, finishes registering it,
+and says so in the log. No value can have been written with it before then.
+
+If training fails with `the dictionary builder panicked`, the zstd library's
+trainer tripped over its sample. It did this on real era-1 data trained from
+one narrow key range; sampling across the whole history avoids that. Try
+another `-seed` or a larger `-samples`.
+
+**What it is worth.** On era-1 genesis state the dictionary saved about 4% on
+disk, next to the store's own block compression. For later eras, whose values
+are larger, the gain is unmeasured. It is worth doing, and was not measured
+to make the store larger anywhere, but nothing depends on it.
+
 ---
 
 ## What the first hour looks like
