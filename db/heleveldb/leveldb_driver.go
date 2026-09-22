@@ -4,31 +4,65 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"path/filepath"
+	"sync"
 	"sync/atomic"
 
+	"github.com/syndtr/goleveldb/leveldb/filter"
+	"github.com/syndtr/goleveldb/leveldb/opt"
 	tmdb "github.com/tendermint/tm-db"
 	"github.com/terra-money/mantlemint/db/hld"
 	"github.com/terra-money/mantlemint/lib"
 )
 
 type Driver struct {
+	// session is the warm store: current values, the iterator index, and every
+	// other prefix except history.
 	session *tmdb.GoLevelDB
-	mode    int
+
+	// cold holds history, the [2] prefix. In a single-store deployment it is
+	// session itself. It is a tmdb.DB rather than a goleveldb so a layer can
+	// sit between the driver and the cold goleveldb, and so tests can put a
+	// store there that fails on demand. A nil cold means session, which only
+	// a Driver built by hand, in tests, has.
+	cold tmdb.DB
+
+	// tiered records whether history was configured into a store of its own.
+	// It is decided from the configuration, never by comparing cold with
+	// session: once a layer wraps the cold goleveldb, the two are different
+	// values even when they would share one store.
+	tiered bool
+
+	// coldPath is where the cold store lives, for error messages.
+	coldPath string
+
+	mode   int
+	binary BinaryIdentity
+
+	// identity is the block the next batch belongs to, set by the sync loop
+	// before it opens the batch. See SetFlushIdentity.
+	identityMu sync.Mutex
+	identity   *flushIdentity
 
 	// historyReads counts point reads that reach the [2] history prefix, which
-	// is what a later split would move onto the cold device. Historical
-	// iteration resolves every key through Get, so it is counted there.
+	// is what the split moves onto the cold device. Historical iteration
+	// resolves every key through Get, so it is counted there.
 	historyReads atomic.Uint64
-
-	// history, when set, replaces session for the history point reads in Get
-	// and Has. Only tests set it, to inject failures that a real goleveldb
-	// cannot produce on demand.
-	history tmdb.DB
 }
 
+// flushIdentity is what the cold watermark says about the batch that writes
+// it. The batch chain from SafeBatchDB down to the driver carries only a
+// height, so the rest arrives here, out of band.
+type flushIdentity struct {
+	height    int64
+	blockHash []byte
+	genesis   bool
+}
+
+// historyDB is the store history is read from and written to.
 func (d *Driver) historyDB() tmdb.DB {
-	if d.history != nil {
-		return d.history
+	if d.cold != nil {
+		return d.cold
 	}
 	return d.session
 }
@@ -40,16 +74,116 @@ func (d *Driver) HistoryReads() uint64 {
 	return d.historyReads.Load()
 }
 
+// Tiered reports whether history lives in a store of its own.
+func (d *Driver) Tiered() bool {
+	return d.tiered
+}
+
+// SetFlushIdentity names the block the next batch at height belongs to: its
+// hash, or, for the flush of genesis state, the genesis flag and no hash. The
+// sync loop calls it before opening each batch. The batch opened at height
+// takes the identity and clears it, so an identity is never used twice and a
+// batch at any other height never sees it.
+//
+// Only a tiered driver uses the identity, to write the cold watermark. A
+// tiered batch that holds history but found no identity for its height
+// refuses to write rather than write a watermark that names the wrong block.
+func (d *Driver) SetFlushIdentity(height int64, blockHash []byte, genesis bool) {
+	d.identityMu.Lock()
+	defer d.identityMu.Unlock()
+	d.identity = &flushIdentity{
+		height:    height,
+		blockHash: append([]byte(nil), blockHash...),
+		genesis:   genesis,
+	}
+}
+
+// takeFlushIdentity returns the identity set for height and clears whatever
+// identity was set, matching or not.
+func (d *Driver) takeFlushIdentity(height int64) *flushIdentity {
+	d.identityMu.Lock()
+	defer d.identityMu.Unlock()
+	id := d.identity
+	d.identity = nil
+	if id == nil || id.height != height {
+		return nil
+	}
+	return id
+}
+
+// Watermark reads the cold watermark. found is false when there is none,
+// which is always the case for a single-store driver: with no cold store there
+// is nothing for a watermark to reconcile.
+func (d *Driver) Watermark() (w Watermark, found bool, err error) {
+	if !d.tiered {
+		return Watermark{}, false, nil
+	}
+	return ReadWatermark(d.cold)
+}
+
+// defaultTierOptions are the options tm-db's NewGoLevelDB opens with. A
+// tiered store opens both tiers with them, so the split changes which device
+// holds a record and nothing else about how it is stored.
+func defaultTierOptions() *opt.Options {
+	return &opt.Options{
+		Filter:                 filter.NewBloomFilter(10),
+		BlockCacheCapacity:     opt.GiB,
+		WriteBuffer:            64 * opt.MiB,
+		DisableBufferPool:      false,
+		DisableSeeksCompaction: true,
+	}
+}
+
+// durableOptions copies o, or the defaults when o is nil, with NoSync pinned
+// to false. goleveldb's NoSync silently turns every WriteSync into a plain
+// write, and the order the tiers commit in only protects anything if each
+// commit is on disk before the next one starts.
+func durableOptions(o *opt.Options) *opt.Options {
+	if o == nil {
+		o = defaultTierOptions()
+	}
+	c := *o
+	c.NoSync = false
+	return &c
+}
+
 func NewLevelDBDriver(config *DriverConfig) (*Driver, error) {
-	ldb, err := tmdb.NewGoLevelDB(config.Name, config.Dir)
+	var ldb *tmdb.GoLevelDB
+	var err error
+	if config.Options == nil && config.Cold == nil {
+		// A single store opens exactly as it always has.
+		ldb, err = tmdb.NewGoLevelDB(config.Name, config.Dir)
+	} else {
+		ldb, err = tmdb.NewGoLevelDBWithOpts(config.Name, config.Dir, durableOptions(config.Options))
+	}
 	if err != nil {
 		return nil, err
 	}
 
-	return &Driver{
+	d := &Driver{
 		session: ldb,
+		cold:    ldb,
 		mode:    config.Mode,
-	}, nil
+		binary:  config.Binary,
+	}
+
+	if config.Cold != nil {
+		cold, err := tmdb.NewGoLevelDBWithOpts(config.Cold.Name, config.Cold.Dir, durableOptions(config.Cold.Options))
+		if err != nil {
+			_ = ldb.Close()
+			return nil, fmt.Errorf("cannot open the cold store %s: %w", tierPath(config.Cold.Dir, config.Cold.Name), err)
+		}
+		d.cold = cold
+		d.tiered = true
+		d.coldPath = tierPath(config.Cold.Dir, config.Cold.Name)
+	}
+
+	return d, nil
+}
+
+// tierPath is where tm-db puts a goleveldb named name in dir.
+func tierPath(dir, name string) string {
+	return filepath.Join(dir, name+".db")
 }
 
 func (d *Driver) newInnerIterator(requestHeight int64, pdb *tmdb.PrefixDB) (tmdb.Iterator, error) {
@@ -179,9 +313,23 @@ func (d *Driver) ReverseIterator(maxHeight int64, start, end []byte) (hld.Height
 	return NewLevelDBReverseIterator(d, maxHeight, start, end)
 }
 
+// Close closes both stores, each once: a single-store driver's cold store is
+// its warm one. Both are closed even when the first fails, and both errors are
+// returned, because an error closing a store can be the only sign that its
+// last write did not land.
 func (d *Driver) Close() error {
-	d.session.Close()
-	return nil
+	warmErr := d.session.Close()
+	if warmErr != nil {
+		warmErr = fmt.Errorf("closing the warm store: %w", warmErr)
+	}
+	if !d.tiered {
+		return warmErr
+	}
+	coldErr := d.cold.Close()
+	if coldErr != nil {
+		coldErr = fmt.Errorf("closing the cold store %s: %w", d.coldPath, coldErr)
+	}
+	return errors.Join(warmErr, coldErr)
 }
 
 func (d *Driver) NewBatch(atHeight int64) hld.HeightLimitEnabledBatch {

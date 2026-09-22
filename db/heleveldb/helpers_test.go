@@ -104,7 +104,7 @@ func historyKey(d *Driver, key string, height int64) string {
 }
 
 // faultyHistory stands in for the store beneath the driver's history reads,
-// passing everything through to the real session except the iterators that
+// passing everything through to the real store except the iterators that
 // wrap decides to break. It exists because a real goleveldb cannot be made to
 // fail one read on demand.
 type faultyHistory struct {
@@ -132,8 +132,14 @@ func (f *faultyHistory) ReverseIterator(start, end []byte) (tmdb.Iterator, error
 // every other key readable. A nil key breaks every history read.
 func breakHistoryOf(d *Driver, key []byte, wrap func(it tmdb.Iterator) (tmdb.Iterator, error)) {
 	prefix := prefixDataWithHeightKey(key)
-	d.history = &faultyHistory{
-		DB: d.session,
+	// Break the store history lives in, but never wrap an earlier break: a
+	// second call replaces the first rather than stacking on top of it.
+	base := d.historyDB()
+	if earlier, ok := base.(*faultyHistory); ok {
+		base = earlier.DB
+	}
+	d.cold = &faultyHistory{
+		DB: base,
 		wrap: func(start []byte, it tmdb.Iterator) (tmdb.Iterator, error) {
 			if key != nil && !bytes.HasPrefix(start, prefix) {
 				return it, nil

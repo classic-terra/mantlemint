@@ -11,10 +11,35 @@ import (
 var _ hld.HeightLimitEnabledBatch = (*LevelBatch)(nil)
 var _ rollbackable.HasRollbackBatch = (*LevelBatch)(nil)
 
+// LevelBatch is one block's writes. In a single-store driver it is one
+// rollbackable batch over the one store, written in one WriteSync, exactly as
+// before the split. In a tiered driver it is two: batch over the warm store,
+// holding current values and the iterator index, and cold over the cold store,
+// holding history and the watermark.
 type LevelBatch struct {
 	height int64
 	batch  *rollbackable.RollbackableBatch
 	mode   int
+
+	// cold is nil in a single-store driver. That is what collapses the
+	// two-tier batch into one, and it follows from the driver's
+	// configuration: see Driver.tiered.
+	cold     *rollbackable.RollbackableBatch
+	coldDB   tmdb.DB
+	coldPath string
+
+	// identity is the block this batch belongs to, taken from the driver when
+	// the batch was opened. binary is the process writing it.
+	identity *flushIdentity
+	binary   BinaryIdentity
+
+	// historyRecords counts the [2] records in cold. Only a batch holding
+	// history moves the watermark.
+	historyRecords int
+
+	// watermarkStaged is set once the watermark, or the decision not to write
+	// one, has been added to cold.
+	watermarkStaged bool
 }
 
 func (b *LevelBatch) keyBytesWithHeight(key []byte) []byte {
@@ -22,11 +47,19 @@ func (b *LevelBatch) keyBytesWithHeight(key []byte) []byte {
 }
 
 func NewLevelDBBatch(atHeight int64, driver *Driver) *LevelBatch {
-	return &LevelBatch{
-		height: atHeight,
-		batch:  rollbackable.NewRollbackableBatch(driver.session),
-		mode:   driver.mode,
+	b := &LevelBatch{
+		height:   atHeight,
+		batch:    rollbackable.NewRollbackableBatch(driver.session),
+		mode:     driver.mode,
+		identity: driver.takeFlushIdentity(atHeight),
+		binary:   driver.binary,
 	}
+	if driver.tiered {
+		b.cold = rollbackable.NewRollbackableBatch(driver.cold)
+		b.coldDB = driver.cold
+		b.coldPath = driver.coldPath
+	}
+	return b
 }
 
 func (b *LevelBatch) Set(key, value []byte) error {
@@ -76,29 +109,143 @@ func (b *LevelBatch) Delete(key []byte) error {
 // it deleted. Restoring the prior value by reading it would make no difference
 // to the store and would put a cold read back on every write.
 func (b *LevelBatch) setHistory(key, value []byte) error {
-	return b.batch.SetNew(key, value)
+	if b.cold == nil {
+		return b.batch.SetNew(key, value)
+	}
+	b.historyRecords++
+	return b.cold.SetNew(key, value)
 }
 
 func (b *LevelBatch) Write() error {
-	return b.batch.Write()
+	if b.cold == nil {
+		return b.batch.Write()
+	}
+	return b.writeTiers(tmdb.Batch.Write)
 }
 
 func (b *LevelBatch) WriteSync() error {
-	return b.batch.WriteSync()
+	if b.cold == nil {
+		return b.batch.WriteSync()
+	}
+	return b.writeTiers(tmdb.Batch.WriteSync)
 }
 
+// writeTiers commits cold, then warm, and writes warm only if cold landed. See
+// orderedBatch for why the order matters.
+func (b *LevelBatch) writeTiers(commit func(tmdb.Batch) error) error {
+	if err := b.stageWatermark(); err != nil {
+		return fmt.Errorf("block at height %d: %w", b.height, err)
+	}
+	if err := commit(newForwardBatch(b.batch, b.cold)); err != nil {
+		return fmt.Errorf("block at height %d (cold store %s): %w", b.height, b.coldPath, err)
+	}
+	return nil
+}
+
+// stageWatermark adds the watermark to the cold half, and its inverse to the
+// cold rollback half. Writing it in the cold batch is what makes it
+// trustworthy: it commits atomically with the history it describes, so it can
+// never claim history that did not land, nor miss history that did.
+//
+// A batch with no history writes no watermark. The startup flush of genesis
+// state runs on every start, and on a database that is already synced it is
+// empty; if it wrote a watermark, every restart would drag the watermark back
+// to the chain's initial height.
+//
+// The genesis flush writes a watermark only when there is none. On a database
+// where no block has committed, genesis state is written again on every
+// restart, and must not overwrite a watermark a block has since written. This
+// is the watermark's only read, once per start.
+//
+// The inverse is computed from this batch's height, not read back and not
+// taken from the sync loop, so nothing uninitialised can reach the disk. A
+// block at H rolls the watermark back to H-1 without a hash or a binary, which
+// the rollback cannot know. A genesis watermark only exists because there was
+// none before it, so its inverse deletes it.
+func (b *LevelBatch) stageWatermark() error {
+	if b.watermarkStaged || b.historyRecords == 0 {
+		return nil
+	}
+	id := b.identity
+	if id == nil {
+		return fmt.Errorf("no block was named for this flush, so the cold watermark cannot say what wrote its history; " +
+			"the sync loop must call SetFlushIdentity before opening each batch")
+	}
+
+	var forward Watermark
+	var undo func() error
+	if id.genesis {
+		_, found, err := ReadWatermark(b.coldDB)
+		if err != nil {
+			return err
+		}
+		if found {
+			b.watermarkStaged = true
+			return nil
+		}
+		forward = Watermark{Kind: WatermarkGenesis, Height: b.height, Binary: b.binary}
+		undo = func() error { return b.cold.RollbackBatch.Delete(watermarkKey) }
+	} else {
+		forward = Watermark{Kind: WatermarkBlock, Height: b.height, BlockHash: id.blockHash, Binary: b.binary}
+		inverse, err := encodeWatermark(Watermark{Kind: WatermarkRolledBack, Height: b.height - 1})
+		if err != nil {
+			return err
+		}
+		undo = func() error { return b.cold.RollbackBatch.Set(watermarkKey, inverse) }
+	}
+
+	encoded, err := encodeWatermark(forward)
+	if err != nil {
+		return fmt.Errorf("cannot encode the cold watermark: %w", err)
+	}
+	// Straight into the underlying batches, not through the rollbackable
+	// Set, which would read the watermark back from the cold store to back
+	// it up. The inverse is already known.
+	if err := b.cold.Batch.Set(watermarkKey, encoded); err != nil {
+		return err
+	}
+	if err := undo(); err != nil {
+		return err
+	}
+	b.watermarkStaged = true
+	return nil
+}
+
+// Close closes the forward batch, or both forward halves. It leaves the
+// rollback batch open: SafeBatchDB.Flush closes the forward batch as soon as
+// it is written, and the sync loop holds the rollback until the next block has
+// applied. Closing it here would leave the loop holding a dead rollback at the
+// one moment it is needed.
 func (b *LevelBatch) Close() error {
-	return b.batch.Close()
+	if b.cold == nil {
+		return b.batch.Close()
+	}
+	return newForwardBatch(b.batch, b.cold).Close()
 }
 
+// RollbackBatch is the batch that undoes this one. With two tiers it undoes
+// warm first and then cold, and stops at the first failure; see orderedBatch.
+// Closing it closes both halves.
 func (b *LevelBatch) RollbackBatch() tmdb.Batch {
 	b.Metric()
-	return b.batch.RollbackBatch
+	if b.cold == nil {
+		return b.batch.RollbackBatch
+	}
+	return newRollbackBatch(b.batch.RollbackBatch, b.cold.RollbackBatch)
 }
 
 func (b *LevelBatch) Metric() {
-	fmt.Printf("[rollback-batch] rollback batch for height %d's record length %d\n",
+	if b.cold == nil {
+		fmt.Printf("[rollback-batch] rollback batch for height %d's record length %d\n",
+			b.height,
+			b.batch.RecordCount,
+		)
+		return
+	}
+	fmt.Printf("[rollback-batch] rollback batch for height %d's record length %d (warm %d, cold %d)\n",
 		b.height,
+		b.batch.RecordCount+b.cold.RecordCount,
 		b.batch.RecordCount,
+		b.cold.RecordCount,
 	)
 }
