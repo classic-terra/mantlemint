@@ -32,8 +32,12 @@ var watermarkKey = append([]byte{5}, []byte("watermark")...)
 //	            block hash, binary version, binary commit
 //
 // A block watermark has a non-empty hash. A genesis watermark and a rolled-back
-// watermark have an empty one; a rolled-back watermark also has an empty
-// binary version and commit.
+// watermark have an empty one. Every watermark this binary writes names a
+// binary. A rolled-back watermark written by an earlier build names none, and
+// still reads: its binary is then unknown, and the zero BinaryIdentity says
+// so. Recording the binary in a rolled-back watermark did not change the
+// layout -- the field was always there, and always empty -- so the version
+// byte is still 1.
 const watermarkFormatV1 = 1
 
 // WatermarkKind says what a watermark's height means.
@@ -50,10 +54,18 @@ const (
 	// tells them apart.
 	WatermarkGenesis WatermarkKind = 2
 
-	// WatermarkRolledBack: the block at Height+1 was rolled back. Which block
-	// is at Height, and which binary wrote it, is not known: the rollback is
-	// written in advance, before the block it undoes is committed, and the
-	// only thing it can know then is the height below it.
+	// WatermarkRolledBack: the block at Height+1 was rolled back, by the
+	// binary named, which is the one that had applied it. Which block is at
+	// Height is not known: the rollback is written in advance, before the
+	// block it undoes is committed, and the only things it can know then are
+	// the height below it and the binary writing it.
+	//
+	// The binary matters when the block rolled back was the chain's first:
+	// no block has committed, so genesis state is written again on the next
+	// start, and the genesis records the rollback left behind were written
+	// by that binary -- startup only lets the binary that wrote genesis apply
+	// the first block. A rolled-back watermark from a build before this one
+	// names no binary (Binary is zero), and startup treats that as unknown.
 	WatermarkRolledBack WatermarkKind = 3
 )
 
@@ -85,7 +97,7 @@ type Watermark struct {
 var ErrUnknownWatermark = errors.New("unreadable cold watermark")
 
 func encodeWatermark(w Watermark) ([]byte, error) {
-	if err := w.validate(); err != nil {
+	if err := w.validate(true); err != nil {
 		return nil, err
 	}
 	buf := make([]byte, 0, 10+3*binary.MaxVarintLen64+len(w.BlockHash)+len(w.Binary.Version)+len(w.Binary.Commit))
@@ -131,15 +143,17 @@ func decodeWatermark(raw []byte) (Watermark, error) {
 		w.BlockHash = fields[0]
 	}
 	w.Binary = BinaryIdentity{Version: string(fields[1]), Commit: string(fields[2])}
-	if err := w.validate(); err != nil {
+	if err := w.validate(false); err != nil {
 		return Watermark{}, fmt.Errorf("%w: %v", ErrUnknownWatermark, err)
 	}
 	return w, nil
 }
 
 // validate holds encode and decode to the same rules, so nothing is written
-// that could not be read back.
-func (w Watermark) validate() error {
+// that could not be read back. Writing is stricter in one respect: a
+// rolled-back watermark must name the binary writing it, while one read back
+// may name none, because builds before this one wrote it without.
+func (w Watermark) validate(writing bool) error {
 	if w.Height < 0 {
 		return fmt.Errorf("negative height %d", w.Height)
 	}
@@ -153,8 +167,11 @@ func (w Watermark) validate() error {
 			return fmt.Errorf("a genesis watermark at height %d has a block hash", w.Height)
 		}
 	case WatermarkRolledBack:
-		if len(w.BlockHash) != 0 || w.Binary != (BinaryIdentity{}) {
-			return fmt.Errorf("a rolled-back watermark at height %d names a block or a binary it cannot know", w.Height)
+		if len(w.BlockHash) != 0 {
+			return fmt.Errorf("a rolled-back watermark at height %d names a block it cannot know", w.Height)
+		}
+		if writing && w.Binary == (BinaryIdentity{}) {
+			return fmt.Errorf("a rolled-back watermark at height %d does not name the binary that rolled the block back", w.Height)
 		}
 	default:
 		return fmt.Errorf("kind %d", byte(w.Kind))

@@ -164,9 +164,13 @@ func (b *LevelBatch) writeTiers(commit func(tmdb.Batch) error) error {
 //
 // The inverse is computed from this batch's height, not read back and not
 // taken from the sync loop, so nothing uninitialised can reach the disk. A
-// block at H rolls the watermark back to H-1 without a hash or a binary, which
-// the rollback cannot know. A genesis watermark only exists because there was
-// none before it, so its inverse deletes it.
+// block at H rolls the watermark back to H-1 without a hash, which the
+// rollback cannot know, but with this batch's binary: the binary that applied
+// the block is the one rolling it back. When H is the chain's first block,
+// that is also the binary that wrote the genesis state the rollback leaves
+// behind, and startup needs to know it before genesis is written again. A
+// genesis watermark only exists because there was none before it, so its
+// inverse deletes it.
 func (b *LevelBatch) stageWatermark() error {
 	if b.watermarkStaged {
 		return nil
@@ -199,7 +203,7 @@ func (b *LevelBatch) stageWatermark() error {
 		undo = func() error { return b.cold.RollbackBatch.Delete(watermarkKey) }
 	} else {
 		forward = Watermark{Kind: WatermarkBlock, Height: b.height, BlockHash: id.blockHash, Binary: b.binary}
-		inverse, err := encodeWatermark(Watermark{Kind: WatermarkRolledBack, Height: b.height - 1})
+		inverse, err := encodeWatermark(Watermark{Kind: WatermarkRolledBack, Height: b.height - 1, Binary: b.binary})
 		if err != nil {
 			return err
 		}

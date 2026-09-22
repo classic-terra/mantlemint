@@ -251,7 +251,7 @@ func TestTheRollbackBatchStillAppliesAfterTheForwardBatchIsClosed(t *testing.T) 
 
 	assert.Equal(t, tierDump(t, want.session), tierDump(t, d.session))
 	assert.Equal(t, withoutWatermark(tierDump(t, want.cold)), withoutWatermark(tierDump(t, d.cold)))
-	assert.Equal(t, Watermark{Kind: WatermarkRolledBack, Height: 4}, watermarkOf(t, d))
+	assert.Equal(t, Watermark{Kind: WatermarkRolledBack, Height: 4, Binary: testBinary}, watermarkOf(t, d))
 }
 
 func TestAWarmRollbackFailureLeavesColdUntouchedAndIsReported(t *testing.T) {
@@ -436,7 +436,7 @@ func TestABlockThatWritesNoHistoryStillMovesTheWatermark(t *testing.T) {
 	// Its rollback still takes the watermark back below it.
 	require.NoError(t, rollback.WriteSync())
 	require.NoError(t, rollback.Close())
-	assert.Equal(t, Watermark{Kind: WatermarkRolledBack, Height: 4}, watermarkOf(t, d))
+	assert.Equal(t, Watermark{Kind: WatermarkRolledBack, Height: 4, Binary: testBinary}, watermarkOf(t, d))
 }
 
 // The genesis flush keeps both of its conditions: without history it writes
@@ -484,7 +484,7 @@ func TestTheWatermarkRoundTrips(t *testing.T) {
 	for _, w := range []Watermark{
 		blockWatermark(4_724_002),
 		{Kind: WatermarkGenesis, Height: 4_724_001, Binary: testBinary},
-		{Kind: WatermarkRolledBack, Height: 4_724_001},
+		{Kind: WatermarkRolledBack, Height: 4_724_000, Binary: testBinary},
 		{Kind: WatermarkBlock, Height: 1, BlockHash: []byte{0}},
 	} {
 		raw, err := encodeWatermark(w)
@@ -527,13 +527,28 @@ func TestAWatermarkThatBreaksItsKindsRulesIsNotWritten(t *testing.T) {
 	for _, w := range []Watermark{
 		{Kind: WatermarkBlock, Height: 5},
 		{Kind: WatermarkGenesis, Height: 5, BlockHash: []byte("h")},
-		{Kind: WatermarkRolledBack, Height: 5, Binary: testBinary},
+		{Kind: WatermarkRolledBack, Height: 5, BlockHash: []byte("h"), Binary: testBinary},
+		{Kind: WatermarkRolledBack, Height: 5},
 		{Kind: 0, Height: 5},
 		{Kind: WatermarkBlock, Height: -1, BlockHash: []byte("h")},
 	} {
 		_, err := encodeWatermark(w)
 		assert.Error(t, err, "%+v", w)
 	}
+}
+
+// Builds before the rolled-back watermark named its binary wrote it with
+// empty binary fields, in the same layout. It still reads, as a rolled-back
+// watermark whose binary is unknown; one with a hash still does not.
+func TestARolledBackWatermarkWithoutABinaryFromAnEarlierBuildStillReads(t *testing.T) {
+	raw := []byte{watermarkFormatV1, byte(WatermarkRolledBack), 0, 0, 0, 0, 0, 0x48, 0x15, 0x20, 0, 0, 0}
+	w, err := decodeWatermark(raw)
+	require.NoError(t, err)
+	assert.Equal(t, Watermark{Kind: WatermarkRolledBack, Height: 4_724_000}, w)
+
+	withHash := []byte{watermarkFormatV1, byte(WatermarkRolledBack), 0, 0, 0, 0, 0, 0x48, 0x15, 0x20, 1, 'h', 0, 0}
+	_, err = decodeWatermark(withHash)
+	assert.ErrorIs(t, err, ErrUnknownWatermark)
 }
 
 func TestNoWatermarkReadsAsAbsent(t *testing.T) {

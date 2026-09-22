@@ -713,8 +713,8 @@ func genesisMark(binary heleveldb.BinaryIdentity) heleveldb.Watermark {
 	return heleveldb.Watermark{Kind: heleveldb.WatermarkGenesis, Height: testInitialHeight, Binary: binary}
 }
 
-func rolledBackMark(height int64) heleveldb.Watermark {
-	return heleveldb.Watermark{Kind: heleveldb.WatermarkRolledBack, Height: height}
+func rolledBackMark(height int64, binary heleveldb.BinaryIdentity) heleveldb.Watermark {
+	return heleveldb.Watermark{Kind: heleveldb.WatermarkRolledBack, Height: height, Binary: binary}
 }
 
 func heightsOf(archive *int64, w *heleveldb.Watermark, state int64) storeHeights {
@@ -746,20 +746,20 @@ func TestReconciliationFollowsTheTable(t *testing.T) {
 		refuse  string         // non-empty: refused, with this in the message
 	}{
 		{name: "empty archive, cold at the state", heights: heightsOf(nil, mark(blockMark(S, me)), S)},
-		{name: "empty archive, cold after a rollback at the state", heights: heightsOf(nil, mark(rolledBackMark(S)), S)},
+		{name: "empty archive, cold after a rollback at the state", heights: heightsOf(nil, mark(rolledBackMark(S, me)), S)},
 		{name: "empty archive, genesis marker, no block committed", heights: heightsOf(nil, mark(genesisMark(me)), genesisState)},
 		{name: "empty archive, cold one block ahead", heights: heightsOf(nil, mark(blockMark(S+1, me)), S), expect: &expectedBlock{height: S + 1, hash: testHash(S + 1)}},
 		{name: "empty archive, cold behind", heights: heightsOf(nil, mark(blockMark(S-1, me)), S), refuse: "have state and no history"},
 		{name: "empty archive, cold two ahead", heights: heightsOf(nil, mark(blockMark(S+2, me)), S), refuse: "2 heights ahead of the state"},
 
 		{name: "all three level", heights: heightsOf(at(S), mark(blockMark(S, me)), S)},
-		{name: "all three level after a rollback", heights: heightsOf(at(S), mark(rolledBackMark(S)), S)},
+		{name: "all three level after a rollback", heights: heightsOf(at(S), mark(rolledBackMark(S, me)), S)},
 		{name: "archive one ahead", heights: heightsOf(at(S+1), mark(blockMark(S, me)), S)},
-		{name: "archive one ahead after an era boundary's rollback", heights: heightsOf(at(S+1), mark(rolledBackMark(S)), S)},
+		{name: "archive one ahead after an era boundary's rollback", heights: heightsOf(at(S+1), mark(rolledBackMark(S, me)), S)},
 
 		{name: "archive and cold one ahead, same binary", heights: heightsOf(at(S+1), mark(blockMark(S+1, me)), S), expect: &expectedBlock{height: S + 1, hash: testHash(S + 1)}},
 		{name: "archive and cold one ahead, another binary", heights: heightsOf(at(S+1), mark(blockMark(S+1, otherBinary)), S), refuse: "Restart with version \"v-other\" commit \"0ther\""},
-		{name: "archive and cold one ahead, rolled-back watermark", heights: heightsOf(at(S+1), mark(rolledBackMark(S+1)), S), refuse: "written by a rollback"},
+		{name: "archive and cold one ahead, rolled-back watermark", heights: heightsOf(at(S+1), mark(rolledBackMark(S+1, me)), S), refuse: "written by a rollback"},
 		{name: "first block interrupted, genesis marker", heights: heightsOf(at(testInitialHeight), mark(genesisMark(me)), genesisState)},
 		{name: "genesis marker from another binary", heights: heightsOf(nil, mark(genesisMark(otherBinary)), genesisState), refuse: "genesis state written by version \"v-other\""},
 		{name: "genesis marker at another initial height", heights: heightsOf(nil, mark(heleveldb.Watermark{Kind: heleveldb.WatermarkGenesis, Height: S + 1, Binary: me}), S), refuse: "initial height is 4724001"},
@@ -1087,7 +1087,7 @@ func TestADatabaseWhereNoBlockCommittedResumesWithItsGenesisMarkerIntact(t *test
 	h.batched = safe_batch.NewSafeBatchDB(h.hldb).(safe_batch.SafeBatchDBCloser)
 
 	stateHeight := testInitialHeight - 1
-	require.NoError(t, refuseGenesisFromAnotherBinary(h.indexer.DB(), stateHeight, reopened, thisBinary()))
+	require.NoError(t, refuseGenesisFromAnotherBinary(h.indexer.DB(), stateHeight, testInitialHeight, reopened, thisBinary()))
 	h.genesis()
 	assert.Equal(t, marker, h.watermark(), "re-running genesis replaced the marker")
 
@@ -1102,7 +1102,7 @@ func TestGenesisWrittenByAnotherBinaryIsRefusedBeforeTheGenesisFlush(t *testing.
 	h := newLoopHarness(t, true)
 	h.genesis()
 
-	err := refuseGenesisFromAnotherBinary(h.indexer.DB(), testInitialHeight-1, h.driver, otherBinary)
+	err := refuseGenesisFromAnotherBinary(h.indexer.DB(), testInitialHeight-1, testInitialHeight, h.driver, otherBinary)
 
 	require.Error(t, err)
 	assert.ErrorIs(t, err, errReconcile)
@@ -1113,7 +1113,224 @@ func TestGenesisWrittenByAnotherBinaryIsRefusedBeforeTheGenesisFlush(t *testing.
 	// Once a block has committed the check has nothing to say: the genesis
 	// flush writes nothing on such a database.
 	h.applyAll(testInitialHeight, testInitialHeight)
-	assert.NoError(t, refuseGenesisFromAnotherBinary(h.indexer.DB(), testInitialHeight, h.driver, otherBinary))
+	assert.NoError(t, refuseGenesisFromAnotherBinary(h.indexer.DB(), testInitialHeight, testInitialHeight, h.driver, otherBinary))
+}
+
+// reopen closes the stores and opens them again the way a restarted process
+// does. between, if set, runs while they are closed.
+func (h *loopHarness) reopen(between func()) {
+	h.t.Helper()
+	require.NoError(h.t, h.driver.Close())
+	if between != nil {
+		between()
+	}
+	driver, err := openDatabase(config.Config{Home: h.home, MantlemintDB: "mantlemint", ColdDir: h.cold})
+	require.NoError(h.t, err)
+	h.t.Cleanup(func() { _ = driver.Close() })
+	h.driver = driver
+	h.hldb = hld.ApplyHeightLimitedDB(driver, &hld.HeightLimitedDBConfig{})
+	h.batched = safe_batch.NewSafeBatchDB(h.hldb).(safe_batch.SafeBatchDBCloser)
+	h.mm.batched = h.batched
+	h.loop.hldb, h.loop.batchedOrigin, h.loop.flushes = h.hldb, h.batched, driver
+	h.loop.chainData = &flushedChainData{hldb: h.hldb}
+}
+
+// startWith is run()'s startup on a database where no block has committed, up
+// to reconciliation: the pre-flush binary check, then the genesis flush. The
+// driver writes as this binary whatever binary is named, so another binary's
+// genesis is told apart by a record only it writes.
+func (h *loopHarness) startWith(binary heleveldb.BinaryIdentity) error {
+	h.t.Helper()
+	if err := refuseGenesisFromAnotherBinary(h.indexer.DB(), testInitialHeight-1, testInitialHeight, h.driver, binary); err != nil {
+		return err
+	}
+	h.genesis()
+	if binary != thisBinary() {
+		h.hldb.SetWriteHeight(testInitialHeight)
+		h.driver.SetFlushIdentity(testInitialHeight, nil, true)
+		h.batched.Open()
+		require.NoError(h.t, h.batched.Set([]byte("only-in-"+binary.Version+"-genesis"), []byte("x")))
+		rollback, err := h.batched.Flush()
+		require.NoError(h.t, err)
+		if rollback != nil {
+			require.NoError(h.t, rollback.Close())
+		}
+		h.hldb.ClearWriteHeight()
+	}
+	return nil
+}
+
+// stores is every record in the cold store, raw -- the watermark and every
+// history record, [2]@initial_height among them -- and the current values the
+// genesis flush writes to the warm store.
+func (h *loopHarness) stores() map[string]string {
+	h.t.Helper()
+	all := map[string]string{}
+	it, err := h.driver.HistoryStore().Iterator(nil, nil)
+	require.NoError(h.t, err)
+	defer it.Close()
+	for ; it.Valid(); it.Next() {
+		all[fmt.Sprintf("cold %X", it.Key())] = fmt.Sprintf("%X", it.Value())
+	}
+	require.NoError(h.t, it.Error())
+	for _, key := range []string{"counter", "params", "only-in-" + otherBinary.Version + "-genesis"} {
+		v, err := h.driver.Get(0, []byte(key))
+		require.NoError(h.t, err)
+		all["warm "+key] = string(v)
+	}
+	return all
+}
+
+func copyDir(t *testing.T, from, to string) {
+	t.Helper()
+	require.NoError(t, os.RemoveAll(to))
+	require.NoError(t, filepath.WalkDir(from, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(from, path)
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return os.MkdirAll(filepath.Join(to, rel), 0o755)
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(filepath.Join(to, rel), data, 0o644)
+	}))
+}
+
+// firstBlockColdHalfOnly leaves the database the chain's first block leaves
+// when the process dies between its cold and its warm half: the archive and
+// the cold store at initial_height, the state still at genesis.
+func firstBlockColdHalfOnly(t *testing.T) *loopHarness {
+	h := newLoopHarness(t, true)
+	h.genesis()
+	warm := filepath.Join(h.home, "mantlemint.db")
+	saved := filepath.Join(t.TempDir(), "warm-at-genesis")
+	h.reopen(func() { copyDir(t, warm, saved) })
+	h.applyAll(testInitialHeight, testInitialHeight)
+	h.reopen(func() { copyDir(t, saved, warm) })
+
+	require.Equal(t, blockMark(testInitialHeight, thisBinary()), h.watermark())
+	require.Equal(t, "genesis", h.counter())
+	require.Equal(t, testInitialHeight, h.archive())
+	return h
+}
+
+// Review finding #2, first state. The chain's first block's cold half
+// committed and its warm half did not, so no block has committed and genesis
+// is written again on the next start. Another binary is refused before it
+// writes its genesis, not afterwards by reconcileHeights.
+func TestAnotherBinaryAfterTheFirstBlocksColdHalfIsRefusedBeforeTheGenesisFlush(t *testing.T) {
+	h := firstBlockColdHalfOnly(t)
+	before := h.stores()
+
+	err := h.startWith(otherBinary)
+
+	require.Error(t, err)
+	assert.ErrorIs(t, err, errReconcile)
+	assert.Equal(t, exitStorageFault, syncExitCode(err))
+	for _, want := range []string{
+		"block archive at height 4724001, cold store at height 4724001 (block watermark), state at height 4724000",
+		"genesis state written by " + describeBinary(thisBinary()),
+		"This binary is " + describeBinary(otherBinary),
+		"Restart with " + describeBinary(thisBinary()),
+		"only genesis is lost",
+	} {
+		assert.Contains(t, err.Error(), want)
+	}
+	assert.Equal(t, before, h.stores(), "the refused binary wrote to the stores")
+}
+
+func TestTheSameBinaryAfterTheFirstBlocksColdHalfResumes(t *testing.T) {
+	h := firstBlockColdHalfOnly(t)
+
+	require.NoError(t, h.startWith(thisBinary()))
+	expect, err := reconcileStorage(h.indexer.DB(), testInitialHeight-1, h.driver, testInitialHeight, thisBinary())
+	require.NoError(t, err)
+	require.NotNil(t, expect)
+	assert.Equal(t, testInitialHeight, expect.height)
+	assert.Equal(t, blockMark(testInitialHeight, thisBinary()), h.watermark())
+}
+
+// firstBlockRolledBack leaves the database an era boundary right after
+// genesis leaves: the second block rejected, and the first rolled back.
+func firstBlockRolledBack(t *testing.T) *loopHarness {
+	h := newLoopHarness(t, true)
+	h.genesis()
+	h.applyAll(testInitialHeight, testInitialHeight)
+	h.mm.inject = func(*tendermint.Block) error { return errors.New("unknown upgrade") }
+	err := h.apply(testInitialHeight + 1)
+	require.Equal(t, exitInjectFailed, syncExitCode(err))
+	h.mm.inject = nil
+
+	require.Equal(t, rolledBackMark(testInitialHeight-1, thisBinary()), h.watermark())
+	require.Equal(t, "genesis", h.counter())
+	return h
+}
+
+// Review finding #2, second state. The chain's first block was rolled back, so
+// no block has committed; the rollback records which binary had applied it,
+// and that binary wrote the genesis the rollback leaves behind.
+func TestAnotherBinaryAfterTheFirstBlockWasRolledBackIsRefusedBeforeTheGenesisFlush(t *testing.T) {
+	h := firstBlockRolledBack(t)
+	before := h.stores()
+
+	err := h.startWith(otherBinary)
+
+	require.Error(t, err)
+	assert.ErrorIs(t, err, errReconcile)
+	assert.Equal(t, exitStorageFault, syncExitCode(err))
+	for _, want := range []string{
+		"cold store at height 4724000 (rolled back watermark), state at height 4724000",
+		"genesis state written by " + describeBinary(thisBinary()),
+		"Restart with " + describeBinary(thisBinary()),
+		"only genesis is lost",
+	} {
+		assert.Contains(t, err.Error(), want)
+	}
+	assert.Equal(t, before, h.stores(), "the refused binary wrote to the stores")
+}
+
+func TestTheSameBinaryAfterTheFirstBlockWasRolledBackResumes(t *testing.T) {
+	h := firstBlockRolledBack(t)
+
+	require.NoError(t, h.startWith(thisBinary()))
+	expect, err := reconcileStorage(h.indexer.DB(), testInitialHeight-1, h.driver, testInitialHeight, thisBinary())
+	require.NoError(t, err)
+	assert.Nil(t, expect)
+	require.NoError(t, h.apply(testInitialHeight))
+}
+
+// A rolled-back watermark from a build that did not record the binary cannot
+// say who wrote the genesis it leaves behind, so any binary is refused.
+func TestAFirstBlockRollbackThatNamesNoBinaryIsRefusedBeforeTheGenesisFlush(t *testing.T) {
+	h := firstBlockRolledBack(t)
+	h.reopen(func() {
+		cold, err := tmdb.NewGoLevelDB("mantlemint", h.cold)
+		require.NoError(t, err)
+		height := testInitialHeight - 1
+		old := []byte{1, byte(heleveldb.WatermarkRolledBack), 0, 0, 0, 0, byte(height >> 24), byte(height >> 16), byte(height >> 8), byte(height), 0, 0, 0}
+		require.NoError(t, cold.SetSync(append([]byte{5}, "watermark"...), old))
+		require.NoError(t, cold.Close())
+	})
+	require.Equal(t, rolledBackMark(testInitialHeight-1, heleveldb.BinaryIdentity{}), h.watermark())
+	before := h.stores()
+
+	for _, binary := range []heleveldb.BinaryIdentity{thisBinary(), otherBinary} {
+		err := h.startWith(binary)
+
+		require.Error(t, err)
+		assert.ErrorIs(t, err, errReconcile)
+		assert.Equal(t, exitStorageFault, syncExitCode(err))
+		assert.Contains(t, err.Error(), "did not note which binary wrote that genesis")
+		assert.Contains(t, err.Error(), "only genesis is lost")
+		assert.Equal(t, before, h.stores(), "the refused binary wrote to the stores")
+	}
 }
 
 // Both stores fail under the flush. The cold half commits first, so it is the
@@ -1224,7 +1441,7 @@ func TestARejectedBlockWhoseRollbackSucceedsIsAnInjectFailureThatResumes(t *test
 
 	stateHeight := testInitialHeight + 1
 	assert.Equal(t, fmt.Sprint(stateHeight), h.counter())
-	assert.Equal(t, rolledBackMark(stateHeight), h.watermark())
+	assert.Equal(t, rolledBackMark(stateHeight, thisBinary()), h.watermark())
 	assert.Equal(t, stateHeight+1, h.archive())
 
 	// The next binary starts here: the archive one ahead, the cold store and

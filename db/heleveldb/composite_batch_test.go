@@ -155,6 +155,7 @@ func TestATwoTierBlockCommitsColdFirstAndRollsBackWarmFirst(t *testing.T) {
 		batch:    rollbackable.NewRollbackableBatch(warmDB),
 		cold:     rollbackable.NewRollbackableBatch(coldDB),
 		coldDB:   coldDB,
+		binary:   testBinary,
 		identity: &flushIdentity{height: 7, blockHash: []byte("hash-7")},
 	}
 	require.NoError(t, b.Set([]byte("k"), []byte("v")))

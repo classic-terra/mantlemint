@@ -276,11 +276,10 @@ func run() int {
 	// there is no way to scan for the highest key.
 	indexerInstance.RegisterIndexerService("height", indexerheight.IndexHeight)
 
-	// A cold store holding only genesis, written by another binary, is
-	// refused before the genesis flush below rewrites genesis state with this
-	// binary's. Afterwards the damage would already be done. See
-	// refuseGenesisFromAnotherBinary.
-	if err := refuseGenesisFromAnotherBinary(indexerInstance.DB(), mm.GetCurrentHeight(), ldb, thisBinary()); err != nil {
+	// Genesis written by another binary is refused before the genesis flush
+	// below rewrites genesis state with this binary's. Afterwards the damage
+	// would already be done. See refuseGenesisFromAnotherBinary.
+	if err := refuseGenesisFromAnotherBinary(indexerInstance.DB(), mm.GetCurrentHeight(), initialHeight, ldb, thisBinary()); err != nil {
 		log.Printf("[sync] %v", err)
 		return exitStorageFault
 	}
@@ -996,17 +995,53 @@ func sameBinaryWroteGenesis(h storeHeights, binary heleveldb.BinaryIdentity) err
 // different binary's genesis would already have mixed into both by the time
 // reconcileHeights refused it.
 //
-// A genesis watermark means no block's cold half has committed: every block
-// flush replaces it.
-func refuseGenesisFromAnotherBinary(indexerDB tmdb.DB, stateHeight int64, cold watermarkSource, binary heleveldb.BinaryIdentity) error {
-	if cold == nil || !cold.Tiered() {
+// No block has committed when the state is below the chain's initial height.
+// mm.Init re-runs genesis on exactly that condition (its last block height is
+// 0), and mantlemint then reports InitialHeight-1 -- or -1, on a database whose
+// state store has never been written. Both are below initialHeight, and the
+// state is reported as initialHeight-1 either way, which is where it will be
+// once genesis has run.
+//
+// Three cold watermarks can stand beside such a state, and each names the
+// binary that wrote the genesis records in the cold store:
+//
+//   - genesis, at initial_height: written by the genesis flush itself.
+//   - block, at initial_height: the first block's cold half committed and its
+//     warm half did not. Startup lets only the binary that wrote genesis apply
+//     the first block, so the block's binary wrote genesis too.
+//   - rolled back, at initial_height-1: the first block was rolled back, by
+//     the binary that applied it. The rollback removed that block's history,
+//     and with it the genesis history of the keys the block wrote; the rest
+//     of genesis is still there. A rolled-back watermark from a build that did
+//     not record the binary is refused: nobody can say who wrote genesis.
+//
+// Anything else is left to reconcileHeights, which refuses it.
+func refuseGenesisFromAnotherBinary(indexerDB tmdb.DB, stateHeight, initialHeight int64, cold watermarkSource, binary heleveldb.BinaryIdentity) error {
+	if cold == nil || !cold.Tiered() || stateHeight >= initialHeight {
 		return nil
 	}
-	heights, err := readStoreHeights(indexerDB, stateHeight, cold)
+	heights, err := readStoreHeights(indexerDB, initialHeight-1, cold)
 	if err != nil {
 		return err
 	}
-	if !heights.found || heights.watermark.Kind != heleveldb.WatermarkGenesis {
+	if !heights.found {
+		return nil
+	}
+	w := heights.watermark
+	switch {
+	case w.Kind == heleveldb.WatermarkGenesis:
+	case w.Kind == heleveldb.WatermarkBlock && w.Height == initialHeight:
+	case w.Kind == heleveldb.WatermarkRolledBack && w.Height == initialHeight-1:
+		if w.Binary == (heleveldb.BinaryIdentity{}) {
+			return fmt.Errorf(
+				"%w: %v. No block has committed: the chain's first block, %d, was rolled back, and the cold store still holds the genesis "+
+					"state written before it. The rollback was recorded by a build that did not note which binary wrote that genesis, so "+
+					"it cannot be checked against this binary (%s). Genesis is written again on every start until a block commits, and "+
+					"another binary's genesis can differ: the records only one of them wrote would survive, in the state and in its history. "+
+					"Delete the state, the cold store and the block archive and start again from genesis; only genesis is lost",
+				errReconcile, heights, initialHeight, describeBinary(binary))
+		}
+	default:
 		return nil
 	}
 	return sameBinaryWroteGenesis(heights, binary)
