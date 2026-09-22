@@ -288,6 +288,9 @@ func run() int {
 		indexer:       indexerInstance,
 		chainData:     chainData,
 		invalidate:    cacheInvalidateChan,
+		report: newSyncReport(reportEvery, func() readCounts {
+			return sampleReadCounts(ldb, chainData)
+		}),
 	})
 
 	switch {
@@ -314,6 +317,7 @@ type syncLoop struct {
 	indexer       *indexer.Indexer
 	chainData     *flushedChainData
 	invalidate    chan int64
+	report        *syncReport
 }
 
 // runSyncLoop applies blocks until the context is cancelled, the feed dies, or
@@ -419,6 +423,8 @@ func applyBlock(loop syncLoop, result *blockFeeder.BlockResult, rollbackBatch *t
 		loop.invalidate <- height
 	}
 
+	loop.report.blockApplied(height)
+
 	return nil
 }
 
@@ -488,6 +494,10 @@ func feedDeath(feed blockFeeder.BlockFeed) <-chan struct{} {
 type flushedChainData struct {
 	hldb   *hld.HeightLimitedDB
 	latest atomic.Int64
+
+	// validatorReads counts the point reads verification makes, so they can be
+	// told apart from every other history read the driver counts.
+	validatorReads atomic.Uint64
 }
 
 func (c *flushedChainData) LatestHeight() int64 {
@@ -498,10 +508,15 @@ func (c *flushedChainData) setLatest(height int64) {
 	c.latest.Store(height)
 }
 
+// ValidatorReads is the number of Get and Has calls Validators has made.
+func (c *flushedChainData) ValidatorReads() uint64 {
+	return c.validatorReads.Load()
+}
+
 func (c *flushedChainData) Validators(height int64) (*tendermint.ValidatorSet, error) {
 	view := c.hldb.BranchHeightLimitedDB(c.LatestHeight())
 
-	return state.NewStore(view).LoadValidators(height)
+	return state.NewStore(countingDB{DB: view, reads: &c.validatorReads}).LoadValidators(height)
 }
 
 // newBlockFeed builds the configured block source. It returns the feed, a

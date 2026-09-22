@@ -3,6 +3,7 @@ package heleveldb
 import (
 	"fmt"
 	"math"
+	"sync/atomic"
 
 	tmdb "github.com/tendermint/tm-db"
 	"github.com/terra-money/mantlemint/db/hld"
@@ -12,6 +13,18 @@ import (
 type Driver struct {
 	session *tmdb.GoLevelDB
 	mode    int
+
+	// historyReads counts point reads that reach the [2] history prefix, which
+	// is what a later split would move onto the cold device. Historical
+	// iteration resolves every key through Get, so it is counted there.
+	historyReads atomic.Uint64
+}
+
+// HistoryReads is the number of Get and Has calls at a non-zero height since
+// the driver was opened. Reads at height 0 are served from the [0] prefix and
+// are not counted.
+func (d *Driver) HistoryReads() uint64 {
+	return d.historyReads.Load()
 }
 
 func NewLevelDBDriver(config *DriverConfig) (*Driver, error) {
@@ -48,6 +61,7 @@ func (d *Driver) Get(maxHeight int64, key []byte) ([]byte, error) {
 		return nil, fmt.Errorf("invalid height")
 	}
 
+	d.historyReads.Add(1)
 	pdb := tmdb.NewPrefixDB(d.session, prefixDataWithHeightKey(key))
 
 	iter, _ := d.newInnerIterator(requestHeight, pdb)
@@ -82,6 +96,7 @@ func (d *Driver) Has(maxHeight int64, key []byte) (bool, error) {
 		return false, fmt.Errorf("invalid height")
 	}
 
+	d.historyReads.Add(1)
 	pdb := tmdb.NewPrefixDB(d.session, prefixDataWithHeightKey(key))
 
 	iter, _ := d.newInnerIterator(requestHeight, pdb)

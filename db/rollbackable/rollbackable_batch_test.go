@@ -1,6 +1,7 @@
 package rollbackable
 
 import (
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -111,4 +112,80 @@ func TestClosingTheBatchLeavesTheRollbackBatchUsable(t *testing.T) {
 
 	write(t, b.RollbackBatch)
 	assert.Equal(t, map[string]string{"k": "old"}, dump(t, db))
+}
+
+// --- backup read counter ----------------------------------------------------
+
+// The counters are process-wide, so each test measures the change it causes.
+func backupReadsDuring(fn func()) BackupReadCounts {
+	before := BackupReads()
+	fn()
+	after := BackupReads()
+
+	var d BackupReadCounts
+	for i := range d.ByPrefix {
+		d.ByPrefix[i] = after.ByPrefix[i] - before.ByPrefix[i]
+	}
+	d.EmptyKey = after.EmptyKey - before.EmptyKey
+	return d
+}
+
+func TestABackupLookupIsCountedUnderTheFirstByteOfItsKey(t *testing.T) {
+	db := newTestDB(t)
+	b := NewRollbackableBatch(db)
+	t.Cleanup(func() { _ = b.Close() })
+
+	got := backupReadsDuring(func() {
+		require.NoError(t, b.Set([]byte("\x02history"), []byte("v")))
+		require.NoError(t, b.Delete([]byte("\x02history")))
+		require.NoError(t, b.Set([]byte("\x00current"), []byte("v")))
+	})
+
+	var want BackupReadCounts
+	want.ByPrefix[2] = 2
+	want.ByPrefix[0] = 1
+	assert.Equal(t, want, got)
+}
+
+func TestABackupLookupOfAnEmptyKeyIsCountedApart(t *testing.T) {
+	db := newTestDB(t)
+	b := NewRollbackableBatch(db)
+	t.Cleanup(func() { _ = b.Close() })
+
+	got := backupReadsDuring(func() {
+		// tm-db refuses an empty key, but the lookup is still attempted and counted.
+		_ = b.Set([]byte{}, []byte("v"))
+	})
+
+	assert.Equal(t, BackupReadCounts{EmptyKey: 1}, got)
+}
+
+// The sync loop builds one batch at a time, but nothing in this package relies
+// on that, so the counters must not lose lookups made concurrently.
+func TestBackupReadCountsAreExactUnderConcurrentBatches(t *testing.T) {
+	db, err := tmdb.NewGoLevelDB("test", t.TempDir())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+
+	const writers, writes = 8, 200
+	got := backupReadsDuring(func() {
+		var wg sync.WaitGroup
+		for w := 0; w < writers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				b := NewRollbackableBatch(db)
+				defer b.Close()
+				for i := 0; i < writes; i++ {
+					_ = b.Set([]byte{2, byte(i)}, []byte("v"))
+					_ = b.Set([]byte{1, byte(i)}, []byte("v"))
+				}
+			}()
+		}
+		wg.Wait()
+	})
+
+	assert.Equal(t, uint64(writers*writes), got.ByPrefix[2])
+	assert.Equal(t, uint64(writers*writes), got.ByPrefix[1])
+	assert.Equal(t, uint64(0), got.ByPrefix[0])
 }
