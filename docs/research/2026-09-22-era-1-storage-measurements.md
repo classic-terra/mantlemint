@@ -4,6 +4,7 @@ type: research
 date: 2026-09-22
 data_sources:
   - lab host, era-1 binary (era/v0.5.x) syncing columbus-5 from genesis, single NVMe device — not yet run
+  - tools/hldratio against a stopped era-1 database (the store holding `[2]`) — not yet run
 ---
 
 # research: era-1 sync throughput and cold reads, single device
@@ -154,3 +155,99 @@ One row per 50,000-block window, from the report lines it spans.
 |---|---|---|
 | Cold point reads per block, `backup_2 + history` | | the table above |
 | Cold point reads per second at the measured rate | | the above × blocks/s |
+
+## 6. Cold encoding ratio (U3)
+
+Goal: measure how densely zstd with a trained dictionary encodes the history
+records era 1 actually writes (R28), before U10 builds the overlay, and choose
+U10's dictionary size and level from the result. The number this replaces is
+the research proxy — ratio 2.13 at 112 KiB, `better` — which was measured on
+current-era IAVL-node values. It is a different regime and says nothing about
+era 1 (R30).
+
+Status: tool built, not yet run. The table below is empty.
+
+### Running it
+
+`tools/hldratio` reads the store that holds the `[2]` history records:
+
+- single store: the warm store, `$MANTLEMINT_HOME/$MANTLEMINT_DB.db`;
+- two stores: the cold store, `$MANTLEMINT_COLD_DIR/$MANTLEMINT_DB.db`.
+
+The node must be stopped. goleveldb takes the LOCK even for a read-only open,
+so the tool cannot read a store a running node holds; it fails at once and
+says so. It opens read-only and writes nothing, so it can run against the
+§5 database between windows, or after the run and before it is discarded.
+
+```
+go run ./tools/hldratio -dir "$MANTLEMINT_HOME" -db "$MANTLEMINT_DB" \
+    -regime "era-1, heights 4,724,001-<H>" [-train 16000] [-eval 50000] [-seed 1]
+```
+
+For a two-store database pass `-dir "$MANTLEMINT_COLD_DIR"`. `-regime` is
+required and has no default; the tool refuses to run without it. It is printed
+on the heading, on every table row and under the table, so a pasted result
+cannot lose it. Put the height window in it: era-1 contents change over the
+range (§1), so a result describes the heights the database had reached.
+
+The tool walks every `[2]` record and counts them by kind: live (flag 0),
+deleted markers (exactly the byte `{1}`), empty values, and anything else. It
+reservoir-samples `-train + -eval` of the non-empty records with `-seed`, so a
+run repeats exactly, and splits them into two disjoint sets. Dictionaries of
+16, 112 and 512 KiB are trained on the live records of the training set
+(`dict.BuildZstdDict`, tailored to `better`); everything is measured on the
+evaluation set. Values are the raw stored bytes, `flag || value`, which is
+what U10's overlay compresses. Each value is encoded on its own
+(`EncodeAll`), without a frame CRC (KTD8). `best` is not measured: with a
+dictionary it runs at about 0.2 MB/s for no ratio gain.
+
+With fewer records than asked for, the records found are split in the same
+proportion; the header prints the sizes actually used.
+
+### Columns
+
+| Column | Meaning |
+|---|---|
+| `regime` | the `-regime` label |
+| `codec` | `snappy` (per value) or `zstd` |
+| `dict` | none, or the requested size with the trained dictionary's actual length |
+| `level` | `default` or `better` |
+| `live c/o` | compressed / original over live records of the evaluation set — the number U10 is sized by |
+| `live o/c` | its inverse, the form the 2.13 proxy is quoted in |
+| `all c/o` | compressed / original over every non-empty evaluation record, deleted markers included. A one-byte marker grows under zstd, so this sits above `live c/o` |
+| `overlay c/o` | U10's likely stored size: one envelope byte (KTD7) plus the smaller of encoded and raw, per record, over every non-empty evaluation record |
+| `encode MB/s`, `decode MB/s` | original live bytes per second on one core, one value at a time. Every value is decoded and compared with its original |
+
+Empty values are counted, never sampled, and appear in no ratio; U10 keeps them
+raw. The snappy row is a proxy: goleveldb compresses whole 4 KiB blocks, not
+single values, and the footprint research measured its on-disk factor at
+about 0.774. It is there to show what per-value zstd gains over per-value
+snappy, not to predict goleveldb's on-disk size.
+
+A synthetic test database (not a measurement) showed dictionary encoding at
+10–15 MB/s against about 50 MB/s without one, on ~800 B values: `EncodeAll`
+resets the encoder's dictionary state for every value. Read the encode column
+against the era-1 history write rate before choosing a dictionary size.
+
+### Results
+
+All values: the regime in each row. None yet. Paste the tool's header lines
+(record counts, average sizes, sample sizes) under the table.
+
+| regime | codec | dict | level | live c/o | live o/c | all c/o | overlay c/o | encode MB/s | decode MB/s |
+|---|---|---|---|---|---|---|---|---|---|
+| | snappy | - | - | | | | | | |
+| | zstd | none | default | | | | | | |
+| | zstd | none | better | | | | | | |
+| | zstd | 16 KiB | default | | | | | | |
+| | zstd | 16 KiB | better | | | | | | |
+| | zstd | 112 KiB | default | | | | | | |
+| | zstd | 112 KiB | better | | | | | | |
+| | zstd | 512 KiB | default | | | | | | |
+| | zstd | 512 KiB | better | | | | | | |
+
+| Derived | Value | From |
+|---|---|---|
+| U10 dictionary size | | the row with the lowest `live c/o` whose encode rate keeps up with the history write rate |
+| U10 level | | same |
+| Expected cold bytes per history byte | | `overlay c/o` of that row |
