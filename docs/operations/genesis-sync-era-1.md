@@ -131,6 +131,45 @@ the history store's cache. That cache is deliberate: historical queries are the
 reads that go to the disks, and it is what keeps repeated ones off them. Next to
 the ~25 GB the first block needs, this does not change what to provision.
 
+### The block archive on the history device
+
+`MANTLEMINT_COLD_DIR` moves the state's history, but not the block archive. The
+archive is its own database, always at `$MANTLEMINT_HOME/indexer.db/` — the
+directory name is fixed; `INDEXER_DB` is read but not used for it — and at
+~640 GB across the full range it does not belong on the NVMe either. Everything
+under `MANTLEMINT_HOME` is:
+
+| Entry | Holds | Device |
+| --- | --- | --- |
+| `mantlemint.db/` | current state, key index, topology | NVMe |
+| `indexer.db/` | the block archive, nothing else | spinning disks |
+| `data/` | wasm blobs | NVMe |
+| `config/` | `app.toml` | either |
+
+Put the archive on the history device by making `indexer.db` a link into it,
+before the first start:
+
+```sh
+# the spinning-disk volume is mounted at /history
+mkdir -p /history/indexer.db /history/cold
+ln -s /history/indexer.db "$MANTLEMINT_HOME/indexer.db"   # or: mount --bind
+export MANTLEMINT_COLD_DIR=/history/cold
+```
+
+Link or bind-mount a directory on the volume, rather than mounting the volume's
+root at `indexer.db`: a freshly made ext4 filesystem has `lost+found/` at its
+root, which would then sit inside the database directory. The database creates
+its directory on the first start, so the link has to exist before then; moving
+the archive later means stopping the node and copying the whole directory.
+
+With both on the spinning disks, every block makes two synchronous writes there
+— the archive first, then the history — before the state commits on the NVMe.
+At ~10 ms per synchronous write that bounds the sync near 50 blocks per second.
+If the sync runs slower than expected, measure those two writes first.
+
+What stays on the NVMe is the current state (tens of GB for the full chain, an
+estimate) and `data/`, whose size across era 1 has not been measured.
+
 ### A dictionary for the history store
 
 A two-store database compresses its history with zstd and a trained
