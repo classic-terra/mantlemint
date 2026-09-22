@@ -115,7 +115,7 @@ the line carries their change over the window divided by `blocks`.
 | `history` | driver `Get`/`Has` calls at a non-zero height, i.e. reads that reach the `[2]` history prefix. Includes the validator reads and historical queries served over RPC; historical iteration is counted once per key it resolves. Excludes the backup lookups |
 | `backup_0`, `backup_1`, `backup_2` | rollback backup lookups — one `Get` per key written — on keys with first byte 0 (current value), 1 (iterator index), 2 (history record) |
 | `backup_other` | backup lookups on any other first byte, or an empty key; expected 0 |
-| `validator` | `Get`/`Has` calls made by commit verification (`flushedChainData.Validators`) through its counted path. Each is also counted in `history`, because the view is branched at the last flushed height, which is non-zero. Only the `p2p` block source verifies commits; with RPC or websocket sources this is 0 |
+| `validator` | `Get`/`Has` calls made by commit verification (`flushedChainData.Validators`) through its counted path. Since `19bf942` these read at height 0, from the current-value records, so they are no longer part of `history`. Only the `p2p` block source verifies commits; with RPC or websocket sources this is 0 |
 
 The reads a split would move to the cold device are `backup_2` plus `history`.
 `history − validator` is what is left when verification is taken out; with no
@@ -142,7 +142,7 @@ One row per 50,000-block window, from the report lines it spans.
 
 ### Cold reads per block, by source (measured)
 
-| Window | history | of which validator | backup [0] | backup [1] | backup [2] | backup other |
+| Window | history | validator (not in history) | backup [0] | backup [1] | backup [2] | backup other |
 |---|---|---|---|---|---|---|
 | 4,724,001 – 4,774,000 | | | | | | |
 | … | | | | | | |
@@ -231,23 +231,85 @@ against the era-1 history write rate before choosing a dictionary size.
 
 ### Results
 
-All values: the regime in each row. None yet. Paste the tool's header lines
-(record counts, average sizes, sample sizes) under the table.
+Measured 2026-09-22 with `hldratio` at `807b8e5`, read-only, against the
+rung-1 database `/home/till/genesis-sync-rung1/home/mantlemint.db` after its
+node was stopped. Regime of every row: **era-1, heights 4,724,001-4,724,021,
+mostly genesis state written at 4,724,001**. This is not per-block churn: 20
+blocks are a rounding error next to the genesis flush. Read these numbers as
+"era-1 genesis state", not as "era-1".
 
-| regime | codec | dict | level | live c/o | live o/c | all c/o | overlay c/o | encode MB/s | decode MB/s |
-|---|---|---|---|---|---|---|---|---|---|
-| | snappy | - | - | | | | | | |
-| | zstd | none | default | | | | | | |
-| | zstd | none | better | | | | | | |
-| | zstd | 16 KiB | default | | | | | | |
-| | zstd | 16 KiB | better | | | | | | |
-| | zstd | 112 KiB | default | | | | | | |
-| | zstd | 112 KiB | better | | | | | | |
-| | zstd | 512 KiB | default | | | | | | |
-| | zstd | 512 KiB | better | | | | | | |
+- `[2]` records: 8,121,340 (601,005,451 B, avg 74.0 B); live 8,120,764; deleted
+  markers 576; empty 0; other 0
+- sample: train 16,000 (15,998 live), eval 50,000 (49,999 live, avg 74.2 B),
+  disjoint; seed 1
+- dictionaries trained at level `better`, `HashBytes` 6, inputs capped at
+  32 KiB; frames without CRC, one value per frame
+
+| codec | dict | level | live c/o | live o/c | all c/o | overlay c/o | encode MB/s | decode MB/s |
+|---|---|---|---|---|---|---|---|---|
+| snappy | - | - | 1.0053 | 0.995 | 1.0053 | 0.9912 | 390.5 | 861.8 |
+| zstd | none | default | 1.0591 | 0.944 | 1.0591 | 0.9584 | 64.4 | 226.6 |
+| zstd | none | better | 1.0526 | 0.950 | 1.0526 | 0.9552 | 16.7 | 194.6 |
+| zstd | 16 KiB (16,503 B) | default | 0.7473 | 1.338 | 0.7473 | 0.6764 | 7.0 | 170.7 |
+| zstd | 16 KiB (16,503 B) | better | 0.7477 | 1.337 | 0.7477 | 0.6773 | 4.9 | 195.7 |
+| zstd | 112 KiB (48,478 B) | default | 0.7452 | 1.342 | 0.7452 | 0.6747 | 6.7 | 193.8 |
+| zstd | 112 KiB (48,478 B) | better | 0.7462 | 1.340 | 0.7462 | 0.6760 | 4.6 | 183.0 |
+| zstd | 512 KiB (48,478 B) | default | 0.7453 | 1.342 | 0.7453 | 0.6747 | 6.3 | 208.9 |
+| zstd | 512 KiB (48,478 B) | better | 0.7463 | 1.340 | 0.7463 | 0.6761 | 4.6 | 201.8 |
 
 | Derived | Value | From |
 |---|---|---|
-| U10 dictionary size | | the row with the lowest `live c/o` whose encode rate keeps up with the history write rate |
-| U10 level | | same |
-| Expected cold bytes per history byte | | `overlay c/o` of that row |
+| U10 dictionary size | 16 KiB is enough; larger requests yield no smaller output and trained to at most 48 KB | the rows above |
+| U10 level | `default`: same ratio as `better`, ~1.5x faster encode | the rows above |
+| Encode rate at `default` with a dictionary | 6.3-7.0 MB/s, ~85-95k values/s | 74 B values |
+| Expected cold bytes per history byte, **per value** | ~0.675 | `overlay c/o`; but see §7 — per value is the wrong comparison |
+
+What this overturned: the plan sized the encoding on a 2.13x proxy measured on
+current-era IAVL-node values averaging ~1 KB. Era-1 genesis values average
+74 B, zstd without a dictionary is worse than raw on them, and the per-value
+gain with a dictionary is ~1.48x against raw values. The level recommendation
+(KTD8: `better`) was also wrong for this data.
+
+## 7. On-disk size, per storage configuration
+
+The per-value table above compares against raw values. What the cold device
+actually stores is goleveldb blocks, which snappy compresses 4 KiB at a time,
+keys included. So the question that decides the engine's compression setting
+under the encoding is an on-disk one.
+
+Measured 2026-09-22 on the same stopped rung-1 database, same regime (era-1,
+heights 4,724,001-4,724,021, mostly genesis state). Every second `[2]` record
+across the whole keyspace (key order kept, so block neighbourhoods stay
+realistic) was written to four fresh goleveldb stores with tm-db-equivalent
+options, then compacted (`CompactRange`) and measured with `du -sb`. The
+dictionary was trained on every 500th value (14,834 samples, 50,181 B) at level
+`better`; values were encoded at `default` through `db/coldenc` as U10 ships it.
+100,000 values read back through the encoding matched the raw store.
+
+- records: 4,060,670; raw key + value bytes: 511,526,113
+
+| Store | Values | Engine compression | On disk (B) | vs. today |
+|---|---|---|---:|---:|
+| A | raw | snappy (today's cold store at encoding v0) | 262,217,453 | — |
+| B | raw | none | 465,817,535 | +78% |
+| C | zstd + dictionary, enveloped | none | 359,732,346 | **+37%** |
+| D | zstd + dictionary, enveloped | snappy | 251,835,334 | **−4%** |
+
+Consequences, applied in `b6ca987`:
+
+- The engine under the encoding keeps snappy (`coldEngineCompression`). With
+  compression off, the encoding stored 37% more than no encoding at all,
+  because snappy over blocks also compresses the long, repetitive history keys,
+  which a per-value encoding never sees. R20 / KTD11 ("the engine beneath is
+  `NoCompression`") were wrong for this data.
+- On era-1 genesis state the dictionary is worth ~4% on disk. Its value for
+  later eras, whose values are larger (the current era averages ~1 KB, mostly
+  wasm state), is unmeasured. With snappy beneath, the encoding is never worse
+  than none.
+
+A library defect found on the way: `dict.BuildZstdDict` (klauspost/compress
+v1.17.11) panicked with `slice bounds out of range [-62006:]` in
+`zstd.BuildDict` when trained on the *first* 16,000 values in key order (one
+narrow key range, highly uniform), at both `default` and `better`. Trained on
+values spread across the keyspace it succeeded. A trainer must sample across
+the keyspace and must recover a panic from the builder.
