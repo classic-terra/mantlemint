@@ -1,6 +1,7 @@
 package heleveldb
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -101,5 +102,82 @@ func TestAHistoricalReverseIteratorWalksTheSameKeysBackwards(t *testing.T) {
 		require.NoError(t, err)
 		keys, _ = drain(t, rit)
 		assert.Equal(t, []string{"d", "b"}, keys)
+	})
+}
+
+func TestAHistoricalIterationPanicsWhenOneKeyCannotBeReadInsteadOfEndingShort(t *testing.T) {
+	forEachMode(t, func(t *testing.T, d *Driver) {
+		seedIteratorHistory(t, d)
+		cause := errors.New("table unreadable")
+		breakHistoryOf(d, []byte("c"), func(it tmdb.Iterator) (tmdb.Iterator, error) {
+			return &failingIterator{Iterator: it, err: cause}, nil
+		})
+
+		for _, reverse := range []bool{false, true} {
+			var it tmdb.Iterator
+			var err error
+			if reverse {
+				it, err = d.ReverseIterator(200, nil, nil)
+			} else {
+				it, err = d.Iterator(200, nil, nil)
+			}
+			require.NoError(t, err)
+
+			var seen []string
+			perr := recoverError(t, func() {
+				for ; it.Valid(); it.Next() {
+					seen = append(seen, string(it.Key()))
+				}
+			})
+			require.NoError(t, it.Close())
+
+			assert.ErrorIs(t, perr, ErrHistoryRead, "reverse=%v", reverse)
+			assert.ErrorIs(t, perr, cause, "reverse=%v", reverse)
+			if reverse {
+				assert.Equal(t, []string{"e", "d"}, seen)
+			} else {
+				assert.Equal(t, []string{"a", "b"}, seen)
+			}
+		}
+	})
+}
+
+func TestAHistoricalIteratorValuePanicsWithTheReadError(t *testing.T) {
+	forEachMode(t, func(t *testing.T, d *Driver) {
+		seedIteratorHistory(t, d)
+		it, err := d.Iterator(200, nil, nil)
+		require.NoError(t, err)
+		defer it.Close()
+		require.True(t, it.Valid())
+		it.Next() // past the cached value of "a", onto "b"
+
+		cause := errors.New("table unreadable")
+		breakHistoryOf(d, []byte("b"), func(it tmdb.Iterator) (tmdb.Iterator, error) {
+			return &failingIterator{Iterator: it, err: cause}, nil
+		})
+
+		perr := recoverError(t, func() { it.Value() })
+		assert.ErrorIs(t, perr, ErrHistoryRead)
+		assert.ErrorIs(t, perr, cause)
+	})
+}
+
+func TestIterationAtHeightZeroDoesNotReadTheHistory(t *testing.T) {
+	forEachMode(t, func(t *testing.T, d *Driver) {
+		seedIteratorHistory(t, d)
+		breakHistoryOf(d, nil, func(it tmdb.Iterator) (tmdb.Iterator, error) {
+			return &failingIterator{Iterator: it, err: errors.New("table unreadable")}, nil
+		})
+
+		it, err := d.Iterator(0, nil, nil)
+		require.NoError(t, err)
+		keys, values := drain(t, it)
+		assert.Equal(t, []string{"a", "b", "d", "e"}, keys)
+		assert.Equal(t, []string{"a1", "b2", "d1", ""}, values)
+
+		rit, err := d.ReverseIterator(0, nil, nil)
+		require.NoError(t, err)
+		keys, _ = drain(t, rit)
+		assert.Equal(t, []string{"e", "d", "b", "a"}, keys)
 	})
 }

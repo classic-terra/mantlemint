@@ -70,7 +70,15 @@ func (i *Iterator) Valid() bool {
 		if bytes.Equal(i.lastValidKey, i.Key()) {
 			return true
 		}
-		if val, _ := i.driver.Get(i.maxHeight, i.Key()); val != nil {
+		// A failed read must not skip the key, or the iteration would end
+		// short and look complete. Iterator callers do not check Error(),
+		// so the failure panics with the driver's ErrHistoryRead, which is
+		// how the SDK's stores report errors and how queries recover them.
+		val, err := i.driver.Get(i.maxHeight, i.Key())
+		if err != nil {
+			panic(err)
+		}
+		if val != nil {
 			i.lastValidKey = i.Key()
 			i.lastValidValue = val
 			return true
@@ -84,6 +92,7 @@ func (i *Iterator) Value() (value []byte) {
 	if bytes.Equal(i.lastValidKey, i.Key()) {
 		return i.lastValidValue
 	}
+	// Panics with the driver's ErrHistoryRead, for the same reason as Valid.
 	val, err := i.driver.Get(i.maxHeight, i.Key())
 	if err != nil {
 		panic(err)

@@ -1,12 +1,21 @@
 package heleveldb
 
 import (
+	"errors"
+	"fmt"
+	"io/fs"
 	"math"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/syndtr/goleveldb/leveldb"
+	"github.com/syndtr/goleveldb/leveldb/opt"
+	"github.com/syndtr/goleveldb/leveldb/util"
+	tmdb "github.com/tendermint/tm-db"
 )
 
 func TestAValueSetAtAHeightIsInvisibleBelowIt(t *testing.T) {
@@ -234,4 +243,192 @@ func TestTheHistoryReadCounterIsExactUnderConcurrentReaders(t *testing.T) {
 	wg.Wait()
 
 	assert.Equal(t, uint64(readers*reads*2), d.HistoryReads())
+}
+
+// assertHistoryReadFails checks that both point reads of key at height report
+// a failed history read carrying cause, rather than absence.
+func assertHistoryReadFails(t *testing.T, d *Driver, height int64, key string, cause error) {
+	t.Helper()
+	v, err := d.Get(height, []byte(key))
+	assert.Nil(t, v)
+	assert.ErrorIs(t, err, ErrHistoryRead)
+	if cause != nil {
+		assert.ErrorIs(t, err, cause)
+	}
+
+	ok, err := d.Has(height, []byte(key))
+	assert.False(t, ok)
+	assert.ErrorIs(t, err, ErrHistoryRead)
+	if cause != nil {
+		assert.ErrorIs(t, err, cause)
+	}
+}
+
+func TestAHistoryIteratorErrorFailsTheReadInsteadOfReturningNil(t *testing.T) {
+	forEachMode(t, func(t *testing.T, d *Driver) {
+		setAt(t, d, 100, "k", "v")
+		cause := errors.New("table unreadable")
+		breakHistoryOf(d, nil, func(it tmdb.Iterator) (tmdb.Iterator, error) {
+			return &failingIterator{Iterator: it, err: cause}, nil
+		})
+
+		assertHistoryReadFails(t, d, 100, "k", cause)
+		// The failure is reported even where the answer would have been
+		// absence, because the store cannot know that.
+		assertHistoryReadFails(t, d, 99, "k", cause)
+	})
+}
+
+func TestAHistoryIteratorThatCannotBeOpenedFailsTheRead(t *testing.T) {
+	forEachMode(t, func(t *testing.T, d *Driver) {
+		setAt(t, d, 100, "k", "v")
+		cause := errors.New("cannot open")
+		breakHistoryOf(d, nil, func(it tmdb.Iterator) (tmdb.Iterator, error) {
+			_ = it.Close()
+			return nil, cause
+		})
+
+		assertHistoryReadFails(t, d, 100, "k", cause)
+	})
+}
+
+func TestAHistoricalReadOfAClosedStoreFailsInsteadOfReturningNil(t *testing.T) {
+	forEachMode(t, func(t *testing.T, d *Driver) {
+		setAt(t, d, 100, "k", "v")
+		require.NoError(t, d.session.Close())
+
+		assertHistoryReadFails(t, d, 100, "k", leveldb.ErrClosed)
+	})
+}
+
+func TestAnEmptyHistoryRecordFailsTheReadInsteadOfPanicking(t *testing.T) {
+	forEachMode(t, func(t *testing.T, d *Driver) {
+		require.NoError(t, d.session.Set([]byte(historyKey(d, "k", 100)), []byte{}))
+
+		assertHistoryReadFails(t, d, 100, "k", nil)
+	})
+}
+
+func TestAKeyWithNoVersionAtOrBelowTheHeightIsAbsentWithoutAnError(t *testing.T) {
+	forEachMode(t, func(t *testing.T, d *Driver) {
+		setAt(t, d, 100, "k", "v")
+		deleteAt(t, d, 200, "k")
+
+		for _, height := range []int64{1, 99, 200, 5000} {
+			v, err := d.Get(height, []byte("k"))
+			assert.NoError(t, err, "height %d", height)
+			assert.Nil(t, v, "height %d", height)
+
+			ok, err := d.Has(height, []byte("k"))
+			assert.NoError(t, err, "height %d", height)
+			assert.False(t, ok, "height %d", height)
+		}
+		v, err := d.Get(100, []byte("never"))
+		assert.NoError(t, err)
+		assert.Nil(t, v)
+	})
+}
+
+func TestAHistoryReadPanicFromBeneathTheDriverSurfacesAsAnError(t *testing.T) {
+	forEachMode(t, func(t *testing.T, d *Driver) {
+		setAt(t, d, 100, "k", "v")
+		// A layer beneath the driver can only report a value it cannot
+		// produce by panicking, and it panics with its own typed error.
+		cause := &HistoryReadError{Key: []byte("k"), Height: 100, Err: errors.New("bad frame")}
+		breakHistoryOf(d, nil, func(it tmdb.Iterator) (tmdb.Iterator, error) {
+			return &panickingIterator{Iterator: it, panicWith: cause}, nil
+		})
+
+		v, err := d.Get(100, []byte("k"))
+		assert.Nil(t, v)
+		assert.ErrorIs(t, err, ErrHistoryRead)
+		assert.Same(t, cause, err, "an error that already reports a failed history read is not wrapped again")
+
+		ok, err := d.Has(100, []byte("k"))
+		assert.False(t, ok)
+		assert.Same(t, cause, err)
+	})
+}
+
+func TestAnUnrelatedPanicFromBeneathTheDriverIsRaisedAgain(t *testing.T) {
+	forEachMode(t, func(t *testing.T, d *Driver) {
+		setAt(t, d, 100, "k", "v")
+		for _, panicWith := range []interface{}{errors.New("unrelated"), "not an error"} {
+			panicWith := panicWith
+			breakHistoryOf(d, nil, func(it tmdb.Iterator) (tmdb.Iterator, error) {
+				return &panickingIterator{Iterator: it, panicWith: panicWith}, nil
+			})
+
+			assert.PanicsWithValue(t, panicWith, func() { _, _ = d.Get(100, []byte("k")) })
+			assert.PanicsWithValue(t, panicWith, func() { _, _ = d.Has(100, []byte("k")) })
+		}
+	})
+}
+
+// A table file lost from the history is the failure the cold tier makes
+// likely: goleveldb opened read-only accepts a directory with a table
+// missing, and only the lookup finds out.
+func TestAMissingTableFileFailsAHistoricalReadInsteadOfReturningNil(t *testing.T) {
+	for _, m := range driverModes {
+		m := m
+		t.Run(m.name, func(t *testing.T) {
+			dir := t.TempDir()
+			d, err := NewLevelDBDriver(&DriverConfig{Name: "test", Dir: dir, Mode: m.mode})
+			require.NoError(t, err)
+			for h := int64(1); h <= 50; h++ {
+				commitAt(t, d, h, func(b *LevelBatch) {
+					for k := 0; k < 20; k++ {
+						require.NoError(t, b.Set([]byte(fmt.Sprintf("key-%02d", k)), []byte(fmt.Sprintf("value-%d-%d", k, h))))
+					}
+				})
+			}
+			// Push everything out of the journal into table files.
+			require.NoError(t, d.session.DB().CompactRange(util.Range{}))
+			require.NoError(t, d.session.Close())
+
+			copied := t.TempDir()
+			srcDir := filepath.Join(dir, "test.db")
+			dstDir := filepath.Join(copied, "test.db")
+			copyDir(t, srcDir, dstDir)
+
+			tables, err := filepath.Glob(filepath.Join(dstDir, "*.ldb"))
+			require.NoError(t, err)
+			require.NotEmpty(t, tables, "the compaction wrote no table files")
+			require.NoError(t, os.Remove(tables[0]))
+
+			ro, err := tmdb.NewGoLevelDBWithOpts("test", copied, &opt.Options{ReadOnly: true})
+			require.NoError(t, err, "a read-only open accepts a directory with a table missing")
+			t.Cleanup(func() { _ = ro.Close() })
+			damaged := &Driver{session: ro, mode: d.mode}
+
+			failed := 0
+			for k := 0; k < 20; k++ {
+				key := []byte(fmt.Sprintf("key-%02d", k))
+				v, err := damaged.Get(30, key)
+				if err != nil {
+					assert.ErrorIs(t, err, ErrHistoryRead)
+					assert.ErrorIs(t, err, fs.ErrNotExist)
+					failed++
+					continue
+				}
+				assert.Equal(t, []byte(fmt.Sprintf("value-%d-30", k)), v, "a readable key reads its value, never nil")
+			}
+			assert.Positive(t, failed, "no read reached the missing table")
+		})
+	}
+}
+
+func copyDir(t *testing.T, src, dst string) {
+	t.Helper()
+	require.NoError(t, os.MkdirAll(dst, 0o755))
+	entries, err := os.ReadDir(src)
+	require.NoError(t, err)
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(src, e.Name()))
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(dst, e.Name()), data, 0o644))
+	}
 }

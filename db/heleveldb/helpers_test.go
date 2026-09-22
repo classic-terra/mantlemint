@@ -1,6 +1,7 @@
 package heleveldb
 
 import (
+	"bytes"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -100,4 +101,78 @@ func rawEntries(t *testing.T, d *Driver) map[string]string {
 
 func historyKey(d *Driver, key string, height int64) string {
 	return string(prefixDataWithHeightKey([]byte(key))) + string(serializeHeight(d.mode, height))
+}
+
+// faultyHistory stands in for the store beneath the driver's history reads,
+// passing everything through to the real session except the iterators that
+// wrap decides to break. It exists because a real goleveldb cannot be made to
+// fail one read on demand.
+type faultyHistory struct {
+	tmdb.DB
+	wrap func(start []byte, it tmdb.Iterator) (tmdb.Iterator, error)
+}
+
+func (f *faultyHistory) Iterator(start, end []byte) (tmdb.Iterator, error) {
+	it, err := f.DB.Iterator(start, end)
+	if err != nil {
+		return nil, err
+	}
+	return f.wrap(start, it)
+}
+
+func (f *faultyHistory) ReverseIterator(start, end []byte) (tmdb.Iterator, error) {
+	it, err := f.DB.ReverseIterator(start, end)
+	if err != nil {
+		return nil, err
+	}
+	return f.wrap(start, it)
+}
+
+// breakHistoryOf makes every history read of key go through wrap, and leaves
+// every other key readable. A nil key breaks every history read.
+func breakHistoryOf(d *Driver, key []byte, wrap func(it tmdb.Iterator) (tmdb.Iterator, error)) {
+	prefix := prefixDataWithHeightKey(key)
+	d.history = &faultyHistory{
+		DB: d.session,
+		wrap: func(start []byte, it tmdb.Iterator) (tmdb.Iterator, error) {
+			if key != nil && !bytes.HasPrefix(start, prefix) {
+				return it, nil
+			}
+			return wrap(it)
+		},
+	}
+}
+
+// failingIterator is an iterator that stopped because it could not read, the
+// way goleveldb reports a missing or corrupt table.
+type failingIterator struct {
+	tmdb.Iterator
+	err error
+}
+
+func (f *failingIterator) Valid() bool  { return false }
+func (f *failingIterator) Error() error { return f.err }
+
+// panickingIterator is still valid but cannot produce its value, the way a
+// decoding layer beneath the driver reports a value it cannot decode.
+type panickingIterator struct {
+	tmdb.Iterator
+	panicWith interface{}
+}
+
+func (p *panickingIterator) Value() []byte { panic(p.panicWith) }
+
+// recoverError runs fn and returns the error it panicked with, or nil if it
+// did not panic. A panic that is not an error fails the test.
+func recoverError(t *testing.T, fn func()) (err error) {
+	t.Helper()
+	defer func() {
+		if r := recover(); r != nil {
+			e, ok := r.(error)
+			require.True(t, ok, "panicked with a non-error %v", r)
+			err = e
+		}
+	}()
+	fn()
+	return nil
 }
