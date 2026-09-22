@@ -6,12 +6,14 @@
 # linked. It is built once and carried to a machine that has no checkout, so
 # the identity is stamped in rather than derived at runtime.
 #
-# ERA and WASMVM are read from go.mod, never written here: the era a binary
+# ERA and WASMVM come from the module graph, never written here: the era a binary
 # executes is the core version it links, and a label that is not derived
 # from the build can disagree with it (the branch this one came from said
 # "v0.5.x" and linked v0.5.22).
-ERA := $(shell awk '$$1 == "github.com/terra-money/core" && $$2 == "=>" {print $$NF}' go.mod)
-WASMVM := $(shell awk '$$1 == "github.com/CosmWasm/wasmvm" {print $$2}' go.mod)
+# Resolved through the module graph, not read off go.mod: under a go 1.16
+# go.mod, an indirect dependency another module already requires is not listed.
+ERA := $(shell go list -m -f '{{if .Replace}}{{.Replace.Version}}{{else}}{{.Version}}{{end}}' github.com/terra-money/core 2>/dev/null)
+WASMVM := $(shell go list -m -f '{{if .Replace}}{{.Replace.Version}}{{else}}{{.Version}}{{end}}' github.com/CosmWasm/wasmvm 2>/dev/null)
 VERSION := $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 COMMIT := $(shell git log -1 --format='%H' 2>/dev/null || echo unknown)
 GO_VERSION := $(shell grep -E '^go [0-9]+\.[0-9]+' go.mod | cut -d ' ' -f 2)
@@ -36,6 +38,7 @@ endif
 # The artifact an operator actually runs: statically linked, no libc on the
 # target, extracted from the image.
 build-static:
+	@test -n "$(ERA)" -a -n "$(WASMVM)" || (echo "cannot resolve the era or the wasmvm version from the module graph (is go installed?)"; exit 1)
 	mkdir -p $(BUILDDIR)
 	$(DOCKER) buildx build \
 		--build-arg GIT_VERSION=$(VERSION) \
