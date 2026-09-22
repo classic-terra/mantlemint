@@ -13,6 +13,7 @@ import (
 	"github.com/klauspost/compress/zstd"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/syndtr/goleveldb/leveldb/opt"
 	tmdb "github.com/tendermint/tm-db"
 	"github.com/terra-money/mantlemint/db/coldenc"
 	"github.com/terra-money/mantlemint/db/coldenc/coldenctest"
@@ -308,9 +309,10 @@ func TestADictionaryThatCannotBeLoadedIsRefusedAtOpenNamingItsID(t *testing.T) {
 	requireRefused(t, err, "dictionary 7 cannot be loaded", tierPath(dirs.cold, "test"))
 }
 
-func TestAnEnvelopedColdStoreOpensWithoutEngineCompression(t *testing.T) {
+func TestAnEnvelopedColdStoreKeepsSnappyBlockCompression(t *testing.T) {
 	c := managedConfig(t.TempDir(), t.TempDir())
-	assert.Equal(t, coldEngineCompression, coldEngineOptions(c, EncodingEnvelopedZstd).Compression)
+	assert.Equal(t, opt.SnappyCompression, coldEngineOptions(c, EncodingEnvelopedZstd).Compression,
+		"measured on era-1 history: with compression off the encoding stored more than no encoding at all")
 	assert.False(t, coldEngineOptions(c, EncodingEnvelopedZstd).NoSync)
 	assert.Equal(t, durableOptions(nil).Compression, coldEngineOptions(c, EncodingRaw).Compression,
 		"a raw store keeps the engine's own compression")

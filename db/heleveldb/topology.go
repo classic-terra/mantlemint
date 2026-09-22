@@ -164,13 +164,18 @@ func (v EncodingVersion) String() string {
 }
 
 // coldEngineCompression is the block compression the cold goleveldb uses under
-// the enveloped encoding. R20 puts compression above the engine, so the engine
-// stores the already compressed values as they are. Whether per-value zstd on
-// era-1's 74-byte values beats goleveldb's own snappy over 4 KiB blocks is not
-// yet measured, so the choice is made here, once, to be trivial to flip.
+// the enveloped encoding. It stays snappy, although the values it stores are
+// already compressed, because a measurement on real era-1 history showed the
+// engine's block compression doing most of the work: over 4.06M records from
+// heights 4,724,001-4,724,021 (mostly genesis state, 74-byte values), raw
+// values under snappy took 262 MB, the enveloped zstd values with compression
+// off took 360 MB, and the enveloped values under snappy took 252 MB. Snappy
+// over 4 KiB blocks also compresses the long, repetitive history keys, which a
+// per-value encoding never sees. With compression off the encoding stored 37%
+// more than no encoding at all; with snappy beneath it is never worse.
 // goleveldb records the compression of every block it writes, so a store
 // written under either setting reads under the other.
-const coldEngineCompression = opt.NoCompression
+const coldEngineCompression = opt.SnappyCompression
 
 // coldEngineOptions are the options the cold goleveldb opens with for a store
 // recording encoding v.

@@ -295,9 +295,10 @@ func (c *codec) close() {
 var _ tmdb.DB = (*DB)(nil)
 
 // DB encodes history values on their way into db and decodes them on their
-// way out. The engine beneath should be opened with compression off: the
-// values it stores are already compressed, and compressing them again costs
-// CPU for nothing.
+// way out. The engine beneath keeps its own block compression: it also
+// compresses the keys, which this layer never sees, and on era-1 history that
+// outweighs what the per-value encoding saves (see coldEngineCompression in
+// db/heleveldb).
 type DB struct {
 	db    tmdb.DB
 	codec *codec
