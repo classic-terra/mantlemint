@@ -116,10 +116,12 @@ re-applies. Pointing `MANTLEMINT_COLD_DIR` at the state's own directory is
 refused, naming both paths.
 
 Choose once, before the first start. A database is not split or joined after
-the fact: moving between one store and two means syncing again. This binary
-does not check that yet — set on a database that already holds its history in
-one store, it would answer historical queries from an empty history store — so
-the choice is the operator's to keep.
+the fact: moving between one store and two means syncing again. The binary
+records the choice in the database on its first start and holds you to it: a
+database that keeps its history in one store refuses to start with
+`MANTLEMINT_COLD_DIR` set, and a two-store database refuses to start without it
+or with a cold store from another run. Both refusals happen before any block is
+fetched, exit 1, and name what to change.
 
 ---
 
