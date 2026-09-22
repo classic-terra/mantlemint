@@ -517,3 +517,16 @@ func TestACorruptArchiveMarkerIsRefusedRatherThanIgnored(t *testing.T) {
 
 	assert.Error(t, err)
 }
+
+// The watermark names a block by the hash the archive indexes it under.
+func TestTheWatermarkNamesABlockByItsBlockIDHash(t *testing.T) {
+	block := &tendermint.Block{Header: tendermint.Header{ChainID: "columbus-5", Height: 4724001, ValidatorsHash: []byte("validators")}, LastCommit: &tendermint.Commit{}}
+	own := block.Hash()
+	require.NotEmpty(t, own)
+
+	fromFeed := []byte("the hash the feed verified")
+	assert.Equal(t, fromFeed, blockHash(&blockFeeder.BlockResult{Block: block, BlockID: &tendermint.BlockID{Hash: fromFeed}}))
+
+	assert.Equal(t, []byte(own), blockHash(&blockFeeder.BlockResult{Block: block}), "no BlockID")
+	assert.Equal(t, []byte(own), blockHash(&blockFeeder.BlockResult{Block: block, BlockID: &tendermint.BlockID{}}), "an empty BlockID")
+}

@@ -94,6 +94,33 @@ advertised block protocol, which is a compile-time constant of the linked
 tendermint. A mismatch there produces zero peers and no other symptom, which is
 why the override exists at all.
 
+### History on its own device
+
+```sh
+export MANTLEMINT_COLD_DIR=/history/mantlemint   # optional
+```
+
+Unset, everything lives in one store under `MANTLEMINT_HOME`, exactly as it
+always has: one database, one write per block.
+
+Set, the state's history — every past version of every key, which is most of
+the ~5 TB — moves into a second store of the same `MANTLEMINT_DB` name inside
+this directory. Put it on the spinning-disk device and keep `MANTLEMINT_HOME`
+on NVMe. Block execution reads only the current state, so the NVMe carries the
+sync and the disks take the history writes and their compaction. Historical
+queries are what read the disks.
+
+Each block is written to the history store first and the state second, so a
+crash between the two leaves history one block ahead, which the next start
+re-applies. Pointing `MANTLEMINT_COLD_DIR` at the state's own directory is
+refused, naming both paths.
+
+Choose once, before the first start. A database is not split or joined after
+the fact: moving between one store and two means syncing again. This binary
+does not check that yet — set on a database that already holds its history in
+one store, it would answer historical queries from an empty history store — so
+the choice is the operator's to keep.
+
 ---
 
 ## What the first hour looks like
@@ -155,7 +182,9 @@ opinion of us to.
 
 ## What this run produces
 
-- **`$MANTLEMINT_HOME/$MANTLEMINT_DB`** — the executed state.
+- **`$MANTLEMINT_HOME/$MANTLEMINT_DB`** — the executed state, and its history
+  unless `MANTLEMINT_COLD_DIR` is set.
+- **`$MANTLEMINT_COLD_DIR/$MANTLEMINT_DB`** — the history, when it is set.
 - **`$MANTLEMINT_HOME/indexer.db`** — the block archive: every applied block
   with its BlockID, as snappy-compressed JSON. Verified readable by the modern
   (cometbft 0.38) tree, so the later IAVL tree run can replay from it rather

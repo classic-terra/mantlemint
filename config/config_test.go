@@ -248,3 +248,65 @@ func TestAnAbsentListVariableIsAnEmptyListRatherThanOneEmptyString(t *testing.T)
 	t.Setenv("A_BLANK_LIST", "   ")
 	assert.Empty(t, getEnvList("A_BLANK_LIST"))
 }
+
+func TestNoColdDirectoryKeepsASingleStore(t *testing.T) {
+	setMandatory(t, t.TempDir())
+	t.Setenv("BLOCK_SOURCE", "p2p")
+	t.Setenv("P2P_PERSISTENT_PEERS", "abc@1.2.3.4:26656")
+	t.Setenv("MANTLEMINT_COLD_DIR", "")
+
+	cfg, err := NewConfig()
+
+	assert.NoError(t, err)
+	assert.Empty(t, cfg.ColdDir)
+}
+
+func TestAColdDirectoryIsRead(t *testing.T) {
+	setMandatory(t, t.TempDir())
+	t.Setenv("BLOCK_SOURCE", "p2p")
+	t.Setenv("P2P_PERSISTENT_PEERS", "abc@1.2.3.4:26656")
+	cold := t.TempDir()
+	t.Setenv("MANTLEMINT_COLD_DIR", cold)
+
+	cfg, err := NewConfig()
+
+	assert.NoError(t, err)
+	assert.Equal(t, cold, cfg.ColdDir)
+}
+
+func TestAColdDirectoryThatIsTheWarmStoreIsRefusedNamingBoth(t *testing.T) {
+	home := t.TempDir()
+	link := filepath.Join(t.TempDir(), "same-home")
+	assert.NoError(t, os.Symlink(home, link))
+
+	for name, cold := range map[string]string{
+		"the same path":        home,
+		"a trailing separator": home + string(filepath.Separator),
+		"a dot segment":        filepath.Join(home, "config", ".."),
+		"a symlink":            link,
+	} {
+		t.Run(name, func(t *testing.T) {
+			setMandatory(t, home)
+			t.Setenv("BLOCK_SOURCE", "p2p")
+			t.Setenv("P2P_PERSISTENT_PEERS", "abc@1.2.3.4:26656")
+			t.Setenv("MANTLEMINT_COLD_DIR", cold)
+
+			_, err := NewConfig()
+
+			assert.Error(t, err)
+			assert.Contains(t, err.Error(), "MANTLEMINT_COLD_DIR="+cold)
+			assert.Contains(t, err.Error(), "MANTLEMINT_HOME="+home)
+		})
+	}
+}
+
+func TestAColdDirectoryWhoseStoreIsNotYetCreatedIsAccepted(t *testing.T) {
+	setMandatory(t, t.TempDir())
+	t.Setenv("BLOCK_SOURCE", "p2p")
+	t.Setenv("P2P_PERSISTENT_PEERS", "abc@1.2.3.4:26656")
+	t.Setenv("MANTLEMINT_COLD_DIR", filepath.Join(t.TempDir(), "not", "yet"))
+
+	_, err := NewConfig()
+
+	assert.NoError(t, err)
+}

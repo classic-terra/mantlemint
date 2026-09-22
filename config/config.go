@@ -37,6 +37,11 @@ type Config struct {
 	IndexerDB    string
 	DisableSync  bool
 
+	// ColdDir is the directory of the cold store, which holds the state's
+	// history: the MANTLEMINT_DB database inside it. Empty keeps the single
+	// store under MANTLEMINT_HOME, exactly as before the split.
+	ColdDir string
+
 	// BlockSource selects where blocks come from: BlockSourceRPC or
 	// BlockSourceP2P.
 	BlockSource string
@@ -106,6 +111,10 @@ func NewConfig() (Config, error) {
 		// IndexerDB is the db name for indexed data. It also holds the block
 		// archive, so it is mandatory under every block source.
 		IndexerDB: getValidEnv("INDEXER_DB"),
+
+		// ColdDir moves history onto its own store, and is meant for a
+		// different device. Unset keeps one store.
+		ColdDir: getOptionalEnv("MANTLEMINT_COLD_DIR"),
 
 		// DisableSync sets a flag where if true mantlemint won't accept any blocks (usually for debugging)
 		DisableSync: func() bool {
@@ -193,7 +202,39 @@ func (cfg Config) validate() error {
 		return fmt.Errorf("unrecognized BLOCK_SOURCE %q; accepted values are %q and %q", cfg.BlockSource, BlockSourceRPC, BlockSourceP2P)
 	}
 
+	if cfg.ColdDir != "" {
+		// Opening one goleveldb as both tiers would fail on its lock at best.
+		// At worst -- through a path spelled differently -- it would be a
+		// store whose watermark and history share a directory with state
+		// that says otherwise. Either way the operator meant something else.
+		warm := resolveDBPath(cfg.Home, cfg.MantlemintDB)
+		cold := resolveDBPath(cfg.ColdDir, cfg.MantlemintDB)
+		if warm == cold {
+			return fmt.Errorf("MANTLEMINT_COLD_DIR=%s puts the cold store at %s, which is the warm store under MANTLEMINT_HOME=%s. "+
+				"Point MANTLEMINT_COLD_DIR at a directory on the history device, or unset it to keep a single store",
+				cfg.ColdDir, cold, cfg.Home)
+		}
+	}
+
 	return nil
+}
+
+// resolveDBPath is where the store named name in dir really is: tm-db's
+// <dir>/<name>.db, made absolute, with symlinks followed as far as the path
+// exists, so two spellings of one directory compare equal.
+func resolveDBPath(dir, name string) string {
+	path := filepath.Join(dir, name+".db")
+	if abs, err := filepath.Abs(path); err == nil {
+		path = abs
+	}
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		return resolved
+	}
+	// The store may not exist yet; resolve the directory it will be made in.
+	if resolved, err := filepath.EvalSymlinks(filepath.Dir(path)); err == nil {
+		return filepath.Join(resolved, filepath.Base(path))
+	}
+	return path
 }
 
 // registerFlags registers the process-wide flags exactly once. pflag panics on

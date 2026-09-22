@@ -9,6 +9,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime/debug"
 	"sync/atomic"
 	"syscall"
@@ -82,11 +83,26 @@ func run() int {
 	sdkConfig.SetAddressVerifier(core.AddressVerifier)
 	sdkConfig.Seal()
 
-	ldb, ldbErr := heleveldb.NewLevelDBDriver(&heleveldb.DriverConfig{
-		Name: mantlemintConfig.MantlemintDB,
-		Dir:  mantlemintConfig.Home,
-		Mode: heleveldb.DriverModeKeySuffixDesc,
-	})
+	driverConfig := &heleveldb.DriverConfig{
+		Name:   mantlemintConfig.MantlemintDB,
+		Dir:    mantlemintConfig.Home,
+		Mode:   heleveldb.DriverModeKeySuffixDesc,
+		Binary: heleveldb.BinaryIdentity{Version: Version, Commit: Commit},
+	}
+	if mantlemintConfig.ColdDir != "" {
+		driverConfig.Cold = &heleveldb.TierConfig{
+			Name: mantlemintConfig.MantlemintDB,
+			Dir:  mantlemintConfig.ColdDir,
+		}
+		log.Printf("[sync] state in %s, history in %s",
+			filepath.Join(mantlemintConfig.Home, mantlemintConfig.MantlemintDB+".db"),
+			filepath.Join(mantlemintConfig.ColdDir, mantlemintConfig.MantlemintDB+".db"))
+	} else {
+		log.Printf("[sync] state and history in one store, %s",
+			filepath.Join(mantlemintConfig.Home, mantlemintConfig.MantlemintDB+".db"))
+	}
+
+	ldb, ldbErr := heleveldb.NewLevelDBDriver(driverConfig)
 	if ldbErr != nil {
 		log.Printf("[sync] cannot open the mantlemint database: %v", ldbErr)
 		return exitError
@@ -163,6 +179,10 @@ func run() int {
 	// set target initial write height to genesis.initialHeight;
 	// this is safe as upon Inject it will be set with block.Height
 	hldb.SetWriteHeight(initialHeight)
+	// This flush runs on every start. It names itself as the genesis flush so
+	// that, on a database where no block has committed yet, re-running
+	// mm.Init does not replace a watermark a block has since written.
+	ldb.SetFlushIdentity(initialHeight, nil, true)
 	batchedOrigin.Open()
 
 	// initialize state machine with genesis
@@ -284,6 +304,7 @@ func run() int {
 		dead:          feedDeath(blockFeed),
 		hldb:          hldb,
 		batchedOrigin: batchedOrigin,
+		flushes:       ldb,
 		mm:            mm,
 		indexer:       indexerInstance,
 		chainData:     chainData,
@@ -313,11 +334,21 @@ type syncLoop struct {
 	dead          <-chan struct{}
 	hldb          *hld.HeightLimitedDB
 	batchedOrigin safe_batch.SafeBatchDBCloser
+	flushes       flushNamer
 	mm            mantlemint.Mantlemint
 	indexer       *indexer.Indexer
 	chainData     *flushedChainData
 	invalidate    chan int64
 	report        *syncReport
+}
+
+var _ flushNamer = (*heleveldb.Driver)(nil)
+
+// flushNamer is the part of the driver the loop tells which block the next
+// batch belongs to. The batch chain from SafeBatchDB down to the driver
+// carries only a height, and the cold watermark needs the block's hash too.
+type flushNamer interface {
+	SetFlushIdentity(height int64, blockHash []byte, genesis bool)
 }
 
 // runSyncLoop applies blocks until the context is cancelled, the feed dies, or
@@ -374,6 +405,9 @@ func applyBlock(loop syncLoop, result *blockFeeder.BlockResult, rollbackBatch *t
 	height := result.Block.Height
 
 	loop.hldb.SetWriteHeight(height)
+	if loop.flushes != nil {
+		loop.flushes.SetFlushIdentity(height, blockHash(result), false)
+	}
 	loop.batchedOrigin.Open()
 
 	if injectErr := loop.mm.Inject(result.Block); injectErr != nil {
@@ -426,6 +460,16 @@ func applyBlock(loop syncLoop, result *blockFeeder.BlockResult, rollbackBatch *t
 	loop.report.blockApplied(height)
 
 	return nil
+}
+
+// blockHash is the hash the cold watermark records for a block: the one its
+// BlockID carries, which is what the archive indexes it under, or the block's
+// own when a feed delivered no BlockID.
+func blockHash(result *blockFeeder.BlockResult) []byte {
+	if result.BlockID != nil && len(result.BlockID.Hash) > 0 {
+		return result.BlockID.Hash
+	}
+	return result.Block.Hash()
 }
 
 // reconcileArchive compares how far the block archive goes against how far the
