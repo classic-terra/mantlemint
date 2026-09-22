@@ -4,10 +4,11 @@
 # The Go version tracks what this tree actually builds with; the wasmvm pin does
 # not move, because it is part of what makes 2021 blocks execute the way they
 # executed in 2021.
-# alpine3.17, not later: musl 1.2.4 (alpine 3.18+) dropped the LFS64 symbols
-# (fstat64, open64) that the prebuilt libwasmvm_muslc.a of wasmvm 0.16.x links
-# against, and the link fails.
-FROM golang:1.21-alpine3.17 AS go-builder
+# The builder is the one terra core v0.5.5-oracle's own release was built with
+# (golang:1.16-alpine3.12): the Go toolchain is part of what decides how
+# blocks execute -- Go 1.19 changed sort.Sort, which the oracle's tally depends
+# on before height 5,701,000 -- so this era is built with the era's toolchain.
+FROM golang:1.16-alpine3.12 AS go-builder
 
 # this comes from standard alpine nightly file
 #  https://github.com/rust-lang/docker-rust-nightly/blob/master/alpine3.12/Dockerfile
@@ -30,9 +31,12 @@ ADD https://github.com/CosmWasm/wasmvm/releases/download/${WASMVM_VERSION}/check
 RUN grep libwasmvm_muslc.a /tmp/wasmvm-checksums.txt | sed 's#libwasmvm_muslc.a#/lib/libwasmvm_muslc.a#' | sha256sum -c -
 
 # use mimalloc for musl
-RUN git clone --depth 1 https://github.com/microsoft/mimalloc; cd mimalloc; mkdir build; cd build; cmake ..; make -j$(nproc); make install
+RUN git clone --depth 1 --branch v2.0.9 https://github.com/microsoft/mimalloc; cd mimalloc; mkdir build; cd build; cmake ..; make -j$(nproc); make install
 
-# force it to use static lib (from above) not standard libgo_cosmwasm.so file
+# force it to use static lib (from above) not standard libgo_cosmwasm.so file.
+# -z muldefs: libwasmvm_muslc.a of wasmvm 0.16.x carries musl objects of its
+# own, which collide with libc.a in a fully static link. terra linked against
+# musl dynamically and never met this; a static binary has to allow it.
 # Stamped in rather than derived at runtime: this binary is carried to a
 # machine with no checkout, and "which mantlemint is this" has to be answerable
 # from the log of a process that has been running for weeks.
@@ -40,7 +44,7 @@ ARG GIT_VERSION=dev
 ARG GIT_COMMIT=unknown
 
 RUN LEDGER_ENABLED=false go build -work -tags muslc,linux -mod=readonly \
-    -ldflags="-X main.Version=${GIT_VERSION} -X main.Commit=${GIT_COMMIT} -extldflags '-L/code/mimalloc/build -lmimalloc -static'" \
+    -ldflags="-X main.Version=${GIT_VERSION} -X main.Commit=${GIT_COMMIT} -extldflags '-L/code/mimalloc/build -lmimalloc -Wl,-z,muldefs -static'" \
     -o build/mantlemint .
 
 FROM alpine:3.12

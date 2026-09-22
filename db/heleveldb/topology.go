@@ -13,6 +13,8 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/terra-money/mantlemint/lib/compat"
+
 	"github.com/syndtr/goleveldb/leveldb/opt"
 	tmdb "github.com/tendermint/tm-db"
 	"github.com/terra-money/mantlemint/db/coldenc"
@@ -151,6 +153,11 @@ const (
 // encodingForNewStores is the version a new tiered database records. A single
 // store records EncodingRaw, which is what it is: its history shares the warm
 // store, which the cold encoding never wraps.
+//
+// This era's binary has no dictionary trainer (it builds with Go 1.16, and
+// the trainer needs a newer klauspost/compress), so unless
+// MANTLEMINT_COLD_INIT_DICT brings one, no dictionary is registered and every
+// history value is stored raw behind its envelope byte.
 const encodingForNewStores = EncodingEnvelopedZstd
 
 func (v EncodingVersion) known() bool {
@@ -240,9 +247,9 @@ func encodeWarmTopology(t Topology) ([]byte, error) {
 	buf = append(buf, topologyFormatV1, byte(t.Layout))
 	buf = append(buf, t.Identity[:]...)
 	buf = append(buf, byte(t.Encoding))
-	buf = binary.AppendUvarint(buf, uint64(len(t.Dictionaries)))
+	buf = compat.AppendUvarint(buf, uint64(len(t.Dictionaries)))
 	for _, e := range t.Dictionaries {
-		buf = binary.BigEndian.AppendUint32(buf, e.ID)
+		buf = compat.AppendUint32(buf, e.ID)
 		buf = append(buf, e.Digest[:]...)
 	}
 	return buf, nil
@@ -347,7 +354,7 @@ func decodeColdIdentity(raw []byte) (coldIdentity, error) {
 // A cold dictionary record is the format version, 1, followed by the
 // dictionary's bytes, which are never empty.
 func coldDictionaryKey(id uint32) []byte {
-	return binary.BigEndian.AppendUint32(append([]byte{}, coldDictionaryPrefix...), id)
+	return compat.AppendUint32(append([]byte{}, coldDictionaryPrefix...), id)
 }
 
 func encodeColdDictionary(dict []byte) []byte {
@@ -993,7 +1000,7 @@ func loadInitDictionary(path string) (Dictionary, error) {
 	if id == 0 {
 		// klauspost/compress refuses a dictionary with ID 0 itself; the rule
 		// is checked here as well so that it does not rest on the library.
-		return Dictionary{}, topologyRefusal("%s=%s is a zstd dictionary without an ID. Frames compressed with it would "+
+		return Dictionary{}, topologyRefusal("%s=%s is a zstd dictionary without an ID (ID 0). Frames compressed with it would "+
 			"not say which dictionary they need; train it with a non-zero dictionary ID", coldInitDictionaryVariable, path)
 	}
 	return Dictionary{ID: id, Bytes: b}, nil

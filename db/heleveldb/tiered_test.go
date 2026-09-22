@@ -4,8 +4,9 @@ import (
 	"bytes"
 	"fmt"
 	"sync"
-	"sync/atomic"
 	"testing"
+
+	"github.com/terra-money/mantlemint/lib/compat"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -607,7 +608,7 @@ func TestClosingATieredDriverClosesBothStoresAndReportsEachError(t *testing.T) {
 // coldReads counts every read made of the store beneath it.
 type coldReads struct {
 	tmdb.DB
-	n atomic.Uint64
+	n compat.Uint64
 }
 
 func (c *coldReads) Get(key []byte) ([]byte, error) { c.n.Add(1); return c.DB.Get(key) }
@@ -655,7 +656,7 @@ func TestHistoricalReadsDuringFlushesPassTheRaceDetector(t *testing.T) {
 	s.blocks(1, 2)
 
 	const last = 60
-	var latest atomic.Int64
+	var latest compat.Int64
 	latest.Store(2)
 	done := make(chan struct{})
 	var wg sync.WaitGroup

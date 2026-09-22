@@ -4,8 +4,9 @@ import (
 	"fmt"
 	"log"
 	"reflect"
-	"sync/atomic"
 	"time"
+
+	"github.com/terra-money/mantlemint/lib/compat"
 
 	"github.com/gogo/protobuf/proto"
 	bc "github.com/tendermint/tendermint/blockchain"
@@ -123,7 +124,7 @@ type Reactor struct {
 	// lastStatus is when a peer last told us where its tip is, as Unix nanos.
 	// The subscription's IsSynced needs it: peers that have stopped answering
 	// status requests cannot vouch for the tip, however recently they connected.
-	lastStatus atomic.Int64
+	lastStatus compat.Int64
 }
 
 // NewReactor builds an inert consumer reactor. Nothing is started and no

@@ -13,8 +13,9 @@ import (
 	"path/filepath"
 	"runtime/debug"
 	"strings"
-	"sync/atomic"
 	"syscall"
+
+	"github.com/terra-money/mantlemint/lib/compat"
 
 	"github.com/cosmos/cosmos-sdk/baseapp"
 	sdk "github.com/cosmos/cosmos-sdk/types"
@@ -179,8 +180,14 @@ func main() {
 	// Subcommands run before the node's configuration is read: NewConfig
 	// panics on node variables a subcommand has no use for, and parses the
 	// command line as the node's.
-	if len(os.Args) > 1 && os.Args[1] == trainDictionaryCommand {
-		os.Exit(trainDictionaryMain(os.Args[2:], os.Stdout, os.Stderr))
+	if len(os.Args) > 1 && os.Args[1] == "train-dictionary" {
+		// This era is built with the toolchain its core release was built
+		// with (Go 1.16), and the dictionary trainer needs a newer
+		// klauspost/compress than that toolchain can build. The era stores
+		// history without a zstd dictionary instead; see encodingForNewStores.
+		fmt.Fprintln(os.Stderr, "mantlemint train-dictionary: not part of this era binary: era "+Era+
+			" is built with Go 1.16 and stores history without a zstd dictionary")
+		os.Exit(2)
 	}
 	if len(os.Args) > 1 && os.Args[1] == eraLedgerCommand {
 		os.Exit(eraLedgerMain(os.Args[2:], os.Stdout, os.Stderr))
@@ -1141,11 +1148,11 @@ func feedDeath(feed blockFeeder.BlockFeed) <-chan struct{} {
 // written height separately, for the feed's lockstep gate.
 type flushedChainData struct {
 	hldb   *hld.HeightLimitedDB
-	latest atomic.Int64
+	latest compat.Int64
 
 	// validatorReads counts the point reads verification makes, so they can be
 	// told apart from every other history read the driver counts.
-	validatorReads atomic.Uint64
+	validatorReads compat.Uint64
 }
 
 func (c *flushedChainData) LatestHeight() int64 {
@@ -1283,7 +1290,7 @@ func newP2PFeed(
 	}
 
 	closer := func() error {
-		return errors.Join(subscription.Close(), node.Close())
+		return compat.Join(subscription.Close(), node.Close())
 	}
 
 	return subscription, start, closer, nil

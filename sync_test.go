@@ -12,9 +12,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/terra-money/mantlemint/lib/compat"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -584,16 +585,16 @@ func TestTheWatermarkNamesABlockByItsBlockIDHash(t *testing.T) {
 func startupEnv(t *testing.T, home, coldDir, feedURL string) {
 	t.Helper()
 
-	t.Setenv("GENESIS_PATH", filepath.Join(home, "genesis.json"))
-	t.Setenv("MANTLEMINT_HOME", home)
-	t.Setenv("CHAIN_ID", "columbus-5")
-	t.Setenv("MANTLEMINT_DB", "mantlemint")
-	t.Setenv("INDEXER_DB", "indexer")
-	t.Setenv("DISABLE_SYNC", "false")
-	t.Setenv("BLOCK_SOURCE", "rpc")
-	t.Setenv("RPC_ENDPOINTS", feedURL)
-	t.Setenv("WS_ENDPOINTS", strings.Replace(feedURL, "http://", "ws://", 1)+"/websocket")
-	t.Setenv("MANTLEMINT_COLD_DIR", coldDir)
+	setenv(t, "GENESIS_PATH", filepath.Join(home, "genesis.json"))
+	setenv(t, "MANTLEMINT_HOME", home)
+	setenv(t, "CHAIN_ID", "columbus-5")
+	setenv(t, "MANTLEMINT_DB", "mantlemint")
+	setenv(t, "INDEXER_DB", "indexer")
+	setenv(t, "DISABLE_SYNC", "false")
+	setenv(t, "BLOCK_SOURCE", "rpc")
+	setenv(t, "RPC_ENDPOINTS", feedURL)
+	setenv(t, "WS_ENDPOINTS", strings.Replace(feedURL, "http://", "ws://", 1)+"/websocket")
+	setenv(t, "MANTLEMINT_COLD_DIR", coldDir)
 
 	configDir := filepath.Join(home, "config")
 	require.NoError(t, os.MkdirAll(configDir, 0o700))
@@ -614,10 +615,10 @@ func runCapturingLog(t *testing.T) (int, string) {
 
 // countingFeed stands in for every block source endpoint, and counts every
 // request made of it, so a test can show that nothing was fetched.
-func countingFeed(t *testing.T) (*httptest.Server, *atomic.Int64) {
+func countingFeed(t *testing.T) (*httptest.Server, *compat.Int64) {
 	t.Helper()
 
-	var hits atomic.Int64
+	var hits compat.Int64
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		hits.Add(1)
 		w.WriteHeader(http.StatusServiceUnavailable)
@@ -1497,4 +1498,22 @@ type panickingFlush struct {
 
 func (panickingFlush) Flush() (tmdb.Batch, error) {
 	panic("the store went away in the middle of a flush")
+}
+
+// setenv is t.Setenv (Go 1.17): it sets an environment variable for the rest
+// of the test and restores the previous value afterwards. This era builds with
+// Go 1.16.
+func setenv(t *testing.T, key, value string) {
+	t.Helper()
+	prev, had := os.LookupEnv(key)
+	if err := os.Setenv(key, value); err != nil {
+		t.Fatalf("setenv %s: %v", key, err)
+	}
+	t.Cleanup(func() {
+		if had {
+			_ = os.Setenv(key, prev)
+		} else {
+			_ = os.Unsetenv(key)
+		}
+	})
 }

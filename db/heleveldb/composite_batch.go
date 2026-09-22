@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/terra-money/mantlemint/lib/compat"
+
 	tmdb "github.com/tendermint/tm-db"
 )
 
@@ -78,5 +80,5 @@ func (b *orderedBatch) write(commit func(tmdb.Batch) error) error {
 
 // Close closes both halves, and returns both errors.
 func (b *orderedBatch) Close() error {
-	return errors.Join(b.first.Close(), b.second.Close())
+	return compat.Join(b.first.Close(), b.second.Close())
 }

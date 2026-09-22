@@ -3,8 +3,9 @@ package main
 import (
 	"fmt"
 	"log"
-	"sync/atomic"
 	"time"
+
+	"github.com/terra-money/mantlemint/lib/compat"
 
 	tmdb "github.com/tendermint/tm-db"
 	"github.com/terra-money/mantlemint/db/heleveldb"
@@ -19,7 +20,7 @@ const reportEvery = 1000
 // not depend on inspecting stacks.
 type countingDB struct {
 	tmdb.DB
-	reads *atomic.Uint64
+	reads *compat.Uint64
 }
 
 func (c countingDB) Get(key []byte) ([]byte, error) {
@@ -92,7 +93,7 @@ type syncReport struct {
 	every  int64
 	sample func() readCounts
 	now    func() time.Time
-	logf   func(format string, args ...any)
+	logf   func(format string, args ...interface{})
 
 	last   readCounts
 	lastAt time.Time
@@ -105,7 +106,7 @@ func newSyncReport(every int64, sample func() readCounts) *syncReport {
 	return newSyncReportWithClock(every, sample, time.Now, log.Printf)
 }
 
-func newSyncReportWithClock(every int64, sample func() readCounts, now func() time.Time, logf func(string, ...any)) *syncReport {
+func newSyncReportWithClock(every int64, sample func() readCounts, now func() time.Time, logf func(string, ...interface{})) *syncReport {
 	return &syncReport{
 		every:  every,
 		sample: sample,

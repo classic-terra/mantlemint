@@ -30,6 +30,18 @@ Instructions") say `git checkout v0.5.5-oracle`, with genesis time
 | tendermint | terra-money/tendermint v0.34.12 |
 | wasmvm | v0.16.0 |
 | ibc-go | v1.1.0 |
+| Go | 1.16 (terra's release image, `golang:1.16-alpine3.12`) |
+
+The toolchain belongs in that table. Before height 5,701,000 the oracle takes
+cross exchange rates as the weighted median of a ballot that is not sorted
+again after conversion, so the result depends on the order `sort.Sort` left
+tied votes in -- and Go 1.19 replaced `sort.Sort`'s algorithm. Built with Go
+1.21, this same code and these same dependencies computed a LUNA/UST rate of
+35.2996 where the chain has 35.3135, and diverged at block 4,724,493 (the
+swap in block 4,724,492 minted a different amount). The era is therefore
+built with Go 1.16, and the code carries the few backports that needs
+(`lib/compat`). The era ledger records the Go version of every binary, and a
+binary built with another Go opens a segment of its own.
 
 Branches are named `era/<core version>`, tags `era-<core version>/<n>`, and
 binaries `mantlemint-<core version>-<commit>`. The Makefile reads the core and
@@ -219,6 +231,14 @@ What stays on the NVMe is the current state (tens of GB for the full chain, an
 estimate) and `data/`, whose size across era 1 has not been measured.
 
 ### A dictionary for the history store
+
+**Not in this era's binary.** The dictionary trainer needs a klauspost/compress
+that Go 1.16 cannot build, so `mantlemint train-dictionary` refuses with a
+message and this era stores history without a dictionary: every value raw
+behind its envelope byte, under the cold store's snappy block compression,
+about 4% larger than with one. `MANTLEMINT_COLD_INIT_DICT` still works with a
+dictionary trained elsewhere. The rest of this section describes the
+mechanism for eras built with a newer toolchain.
 
 A two-store database compresses its history with zstd and a trained
 dictionary. **Values written before a dictionary exists stay raw for good**:

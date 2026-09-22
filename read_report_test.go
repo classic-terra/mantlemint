@@ -34,7 +34,7 @@ func TestTheReadReportFiresOnceEveryNBlocks(t *testing.T) {
 	r := newSyncReportWithClock(3,
 		func() readCounts { return counts },
 		func() time.Time { return clock },
-		func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) },
+		func(format string, args ...interface{}) { lines = append(lines, fmt.Sprintf(format, args...)) },
 	)
 
 	for h := int64(1); h <= 7; h++ {

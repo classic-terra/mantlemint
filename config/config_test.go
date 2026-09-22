@@ -14,12 +14,12 @@ import (
 func setMandatory(t *testing.T, home string) {
 	t.Helper()
 
-	t.Setenv("GENESIS_PATH", filepath.Join(home, "genesis.json"))
-	t.Setenv("MANTLEMINT_HOME", home)
-	t.Setenv("CHAIN_ID", "columbus-5")
-	t.Setenv("MANTLEMINT_DB", "mantlemint")
-	t.Setenv("INDEXER_DB", "indexer")
-	t.Setenv("DISABLE_SYNC", "false")
+	setenv(t, "GENESIS_PATH", filepath.Join(home, "genesis.json"))
+	setenv(t, "MANTLEMINT_HOME", home)
+	setenv(t, "CHAIN_ID", "columbus-5")
+	setenv(t, "MANTLEMINT_DB", "mantlemint")
+	setenv(t, "INDEXER_DB", "indexer")
+	setenv(t, "DISABLE_SYNC", "false")
 
 	// viper treats a missing app.toml as an error, so every home needs one.
 	// This is production behaviour, not a test fixture: an operator has to
@@ -33,14 +33,14 @@ func setMandatory(t *testing.T, home string) {
 
 func TestAMissingAppTomlIsReportedWithThePathToCreateItIn(t *testing.T) {
 	home := t.TempDir()
-	t.Setenv("GENESIS_PATH", filepath.Join(home, "genesis.json"))
-	t.Setenv("MANTLEMINT_HOME", home)
-	t.Setenv("CHAIN_ID", "columbus-5")
-	t.Setenv("MANTLEMINT_DB", "mantlemint")
-	t.Setenv("INDEXER_DB", "indexer")
-	t.Setenv("DISABLE_SYNC", "false")
-	t.Setenv("BLOCK_SOURCE", "p2p")
-	t.Setenv("P2P_PERSISTENT_PEERS", "abc@1.2.3.4:26656")
+	setenv(t, "GENESIS_PATH", filepath.Join(home, "genesis.json"))
+	setenv(t, "MANTLEMINT_HOME", home)
+	setenv(t, "CHAIN_ID", "columbus-5")
+	setenv(t, "MANTLEMINT_DB", "mantlemint")
+	setenv(t, "INDEXER_DB", "indexer")
+	setenv(t, "DISABLE_SYNC", "false")
+	setenv(t, "BLOCK_SOURCE", "p2p")
+	setenv(t, "P2P_PERSISTENT_PEERS", "abc@1.2.3.4:26656")
 
 	_, err := NewConfig()
 
@@ -51,8 +51,8 @@ func TestAMissingAppTomlIsReportedWithThePathToCreateItIn(t *testing.T) {
 
 func TestTheDefaultBlockSourceIsRPCSoExistingDeploymentsAreUnaffected(t *testing.T) {
 	setMandatory(t, t.TempDir())
-	t.Setenv("RPC_ENDPOINTS", "http://localhost:26657")
-	t.Setenv("WS_ENDPOINTS", "ws://localhost:26657/websocket")
+	setenv(t, "RPC_ENDPOINTS", "http://localhost:26657")
+	setenv(t, "WS_ENDPOINTS", "ws://localhost:26657/websocket")
 
 	cfg, err := NewConfig()
 
@@ -66,8 +66,8 @@ func TestTheDefaultBlockSourceIsRPCSoExistingDeploymentsAreUnaffected(t *testing
 func TestAP2PSyncStartsWithNoRPCOrWebsocketEndpoints(t *testing.T) {
 	home := t.TempDir()
 	setMandatory(t, home)
-	t.Setenv("BLOCK_SOURCE", "p2p")
-	t.Setenv("P2P_PERSISTENT_PEERS", "abc@169.155.169.234:26656")
+	setenv(t, "BLOCK_SOURCE", "p2p")
+	setenv(t, "P2P_PERSISTENT_PEERS", "abc@169.155.169.234:26656")
 
 	cfg, err := NewConfig()
 
@@ -79,7 +79,7 @@ func TestAP2PSyncStartsWithNoRPCOrWebsocketEndpoints(t *testing.T) {
 
 func TestAnRPCSyncStillRequiresItsEndpoints(t *testing.T) {
 	setMandatory(t, t.TempDir())
-	t.Setenv("WS_ENDPOINTS", "ws://localhost:26657/websocket")
+	setenv(t, "WS_ENDPOINTS", "ws://localhost:26657/websocket")
 
 	_, err := NewConfig()
 
@@ -91,7 +91,7 @@ func TestAnRPCSyncStillRequiresItsEndpoints(t *testing.T) {
 
 func TestAnRPCSyncStillRequiresItsWebsocketEndpoints(t *testing.T) {
 	setMandatory(t, t.TempDir())
-	t.Setenv("RPC_ENDPOINTS", "http://localhost:26657")
+	setenv(t, "RPC_ENDPOINTS", "http://localhost:26657")
 
 	_, err := NewConfig()
 
@@ -101,9 +101,9 @@ func TestAnRPCSyncStillRequiresItsWebsocketEndpoints(t *testing.T) {
 
 func TestPersistentPeersAndSeedsAreSeparateSettings(t *testing.T) {
 	setMandatory(t, t.TempDir())
-	t.Setenv("BLOCK_SOURCE", "p2p")
-	t.Setenv("P2P_PERSISTENT_PEERS", "abc@169.155.169.234:26656,def@169.155.171.131:26656")
-	t.Setenv("P2P_SEEDS", "seed@1.2.3.4:26656")
+	setenv(t, "BLOCK_SOURCE", "p2p")
+	setenv(t, "P2P_PERSISTENT_PEERS", "abc@169.155.169.234:26656,def@169.155.171.131:26656")
+	setenv(t, "P2P_SEEDS", "seed@1.2.3.4:26656")
 
 	cfg, err := NewConfig()
 
@@ -119,8 +119,8 @@ func TestPersistentPeersAndSeedsAreSeparateSettings(t *testing.T) {
 
 func TestSeedsAloneAreAcceptedForOrdinaryDiscovery(t *testing.T) {
 	setMandatory(t, t.TempDir())
-	t.Setenv("BLOCK_SOURCE", "p2p")
-	t.Setenv("P2P_SEEDS", "seed@1.2.3.4:26656")
+	setenv(t, "BLOCK_SOURCE", "p2p")
+	setenv(t, "P2P_SEEDS", "seed@1.2.3.4:26656")
 
 	cfg, err := NewConfig()
 
@@ -131,7 +131,7 @@ func TestSeedsAloneAreAcceptedForOrdinaryDiscovery(t *testing.T) {
 func TestAP2PSyncWithNoWayIntoTheNetworkIsRejected(t *testing.T) {
 	home := t.TempDir()
 	setMandatory(t, home)
-	t.Setenv("BLOCK_SOURCE", "p2p")
+	setenv(t, "BLOCK_SOURCE", "p2p")
 
 	_, err := NewConfig()
 
@@ -152,7 +152,7 @@ func TestAPopulatedAddressBookIsAWayIntoTheNetwork(t *testing.T) {
 		[]byte(`{"key":"abc","addrs":[{"addr":{"id":"x","ip":"1.2.3.4","port":26656}}]}`), 0o600))
 
 	setMandatory(t, home)
-	t.Setenv("BLOCK_SOURCE", "p2p")
+	setenv(t, "BLOCK_SOURCE", "p2p")
 
 	_, err := NewConfig()
 
@@ -169,7 +169,7 @@ func TestAnEmptyAddressBookIsNotAWayIntoTheNetwork(t *testing.T) {
 		[]byte(`{"key":"abc","addrs":[]}`), 0o600))
 
 	setMandatory(t, home)
-	t.Setenv("BLOCK_SOURCE", "p2p")
+	setenv(t, "BLOCK_SOURCE", "p2p")
 
 	_, err := NewConfig()
 
@@ -183,7 +183,7 @@ func TestACorruptAddressBookIsNotAWayIntoTheNetwork(t *testing.T) {
 	assert.NoError(t, os.WriteFile(filepath.Join(configDir, "addrbook.json"), []byte("{not json"), 0o600))
 
 	setMandatory(t, home)
-	t.Setenv("BLOCK_SOURCE", "p2p")
+	setenv(t, "BLOCK_SOURCE", "p2p")
 
 	_, err := NewConfig()
 
@@ -192,7 +192,7 @@ func TestACorruptAddressBookIsNotAWayIntoTheNetwork(t *testing.T) {
 
 func TestAnUnrecognisedBlockSourceIsRejectedWithTheAcceptedValues(t *testing.T) {
 	setMandatory(t, t.TempDir())
-	t.Setenv("BLOCK_SOURCE", "carrier-pigeon")
+	setenv(t, "BLOCK_SOURCE", "carrier-pigeon")
 
 	_, err := NewConfig()
 
@@ -206,9 +206,9 @@ func TestAnUnrecognisedBlockSourceIsRejectedWithTheAcceptedValues(t *testing.T) 
 // exist -- and has to fail loudly when it is not a number.
 func TestTheBlockProtocolVersionOverrideIsParsed(t *testing.T) {
 	setMandatory(t, t.TempDir())
-	t.Setenv("BLOCK_SOURCE", "p2p")
-	t.Setenv("P2P_PERSISTENT_PEERS", "abc@1.2.3.4:26656")
-	t.Setenv("P2P_BLOCK_PROTOCOL_VERSION", "12")
+	setenv(t, "BLOCK_SOURCE", "p2p")
+	setenv(t, "P2P_PERSISTENT_PEERS", "abc@1.2.3.4:26656")
+	setenv(t, "P2P_BLOCK_PROTOCOL_VERSION", "12")
 
 	cfg, err := NewConfig()
 
@@ -218,9 +218,9 @@ func TestTheBlockProtocolVersionOverrideIsParsed(t *testing.T) {
 
 func TestANonNumericBlockProtocolVersionIsRejected(t *testing.T) {
 	setMandatory(t, t.TempDir())
-	t.Setenv("BLOCK_SOURCE", "p2p")
-	t.Setenv("P2P_PERSISTENT_PEERS", "abc@1.2.3.4:26656")
-	t.Setenv("P2P_BLOCK_PROTOCOL_VERSION", "eleven")
+	setenv(t, "BLOCK_SOURCE", "p2p")
+	setenv(t, "P2P_PERSISTENT_PEERS", "abc@1.2.3.4:26656")
+	setenv(t, "P2P_BLOCK_PROTOCOL_VERSION", "eleven")
 
 	_, err := NewConfig()
 
@@ -230,8 +230,8 @@ func TestANonNumericBlockProtocolVersionIsRejected(t *testing.T) {
 
 func TestTheBlockProtocolVersionDefaultsToTheLinkedTendermint(t *testing.T) {
 	setMandatory(t, t.TempDir())
-	t.Setenv("BLOCK_SOURCE", "p2p")
-	t.Setenv("P2P_PERSISTENT_PEERS", "abc@1.2.3.4:26656")
+	setenv(t, "BLOCK_SOURCE", "p2p")
+	setenv(t, "P2P_PERSISTENT_PEERS", "abc@1.2.3.4:26656")
 
 	cfg, err := NewConfig()
 
@@ -245,15 +245,15 @@ func TestTheBlockProtocolVersionDefaultsToTheLinkedTendermint(t *testing.T) {
 func TestAnAbsentListVariableIsAnEmptyListRatherThanOneEmptyString(t *testing.T) {
 	assert.Empty(t, getEnvList("DEFINITELY_NOT_SET_ANYWHERE"))
 
-	t.Setenv("A_BLANK_LIST", "   ")
+	setenv(t, "A_BLANK_LIST", "   ")
 	assert.Empty(t, getEnvList("A_BLANK_LIST"))
 }
 
 func TestNoColdDirectoryKeepsASingleStore(t *testing.T) {
 	setMandatory(t, t.TempDir())
-	t.Setenv("BLOCK_SOURCE", "p2p")
-	t.Setenv("P2P_PERSISTENT_PEERS", "abc@1.2.3.4:26656")
-	t.Setenv("MANTLEMINT_COLD_DIR", "")
+	setenv(t, "BLOCK_SOURCE", "p2p")
+	setenv(t, "P2P_PERSISTENT_PEERS", "abc@1.2.3.4:26656")
+	setenv(t, "MANTLEMINT_COLD_DIR", "")
 
 	cfg, err := NewConfig()
 
@@ -263,10 +263,10 @@ func TestNoColdDirectoryKeepsASingleStore(t *testing.T) {
 
 func TestAColdDirectoryIsRead(t *testing.T) {
 	setMandatory(t, t.TempDir())
-	t.Setenv("BLOCK_SOURCE", "p2p")
-	t.Setenv("P2P_PERSISTENT_PEERS", "abc@1.2.3.4:26656")
+	setenv(t, "BLOCK_SOURCE", "p2p")
+	setenv(t, "P2P_PERSISTENT_PEERS", "abc@1.2.3.4:26656")
 	cold := t.TempDir()
-	t.Setenv("MANTLEMINT_COLD_DIR", cold)
+	setenv(t, "MANTLEMINT_COLD_DIR", cold)
 
 	cfg, err := NewConfig()
 
@@ -287,9 +287,9 @@ func TestAColdDirectoryThatIsTheWarmStoreIsRefusedNamingBoth(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			setMandatory(t, home)
-			t.Setenv("BLOCK_SOURCE", "p2p")
-			t.Setenv("P2P_PERSISTENT_PEERS", "abc@1.2.3.4:26656")
-			t.Setenv("MANTLEMINT_COLD_DIR", cold)
+			setenv(t, "BLOCK_SOURCE", "p2p")
+			setenv(t, "P2P_PERSISTENT_PEERS", "abc@1.2.3.4:26656")
+			setenv(t, "MANTLEMINT_COLD_DIR", cold)
 
 			_, err := NewConfig()
 
@@ -302,9 +302,9 @@ func TestAColdDirectoryThatIsTheWarmStoreIsRefusedNamingBoth(t *testing.T) {
 
 func TestAColdDirectoryWhoseStoreIsNotYetCreatedIsAccepted(t *testing.T) {
 	setMandatory(t, t.TempDir())
-	t.Setenv("BLOCK_SOURCE", "p2p")
-	t.Setenv("P2P_PERSISTENT_PEERS", "abc@1.2.3.4:26656")
-	t.Setenv("MANTLEMINT_COLD_DIR", filepath.Join(t.TempDir(), "not", "yet"))
+	setenv(t, "BLOCK_SOURCE", "p2p")
+	setenv(t, "P2P_PERSISTENT_PEERS", "abc@1.2.3.4:26656")
+	setenv(t, "MANTLEMINT_COLD_DIR", filepath.Join(t.TempDir(), "not", "yet"))
 
 	_, err := NewConfig()
 
@@ -313,10 +313,10 @@ func TestAColdDirectoryWhoseStoreIsNotYetCreatedIsAccepted(t *testing.T) {
 
 func TestAnInitialColdDictionaryIsRead(t *testing.T) {
 	setMandatory(t, t.TempDir())
-	t.Setenv("BLOCK_SOURCE", "p2p")
-	t.Setenv("P2P_PERSISTENT_PEERS", "abc@1.2.3.4:26656")
-	t.Setenv("MANTLEMINT_COLD_DIR", t.TempDir())
-	t.Setenv("MANTLEMINT_COLD_INIT_DICT", "/lab/era1.dict")
+	setenv(t, "BLOCK_SOURCE", "p2p")
+	setenv(t, "P2P_PERSISTENT_PEERS", "abc@1.2.3.4:26656")
+	setenv(t, "MANTLEMINT_COLD_DIR", t.TempDir())
+	setenv(t, "MANTLEMINT_COLD_INIT_DICT", "/lab/era1.dict")
 
 	cfg, err := NewConfig()
 
@@ -326,14 +326,32 @@ func TestAnInitialColdDictionaryIsRead(t *testing.T) {
 
 func TestAnInitialColdDictionaryWithoutAColdDirectoryIsRefusedNamingBoth(t *testing.T) {
 	setMandatory(t, t.TempDir())
-	t.Setenv("BLOCK_SOURCE", "p2p")
-	t.Setenv("P2P_PERSISTENT_PEERS", "abc@1.2.3.4:26656")
-	t.Setenv("MANTLEMINT_COLD_DIR", "")
-	t.Setenv("MANTLEMINT_COLD_INIT_DICT", "/lab/era1.dict")
+	setenv(t, "BLOCK_SOURCE", "p2p")
+	setenv(t, "P2P_PERSISTENT_PEERS", "abc@1.2.3.4:26656")
+	setenv(t, "MANTLEMINT_COLD_DIR", "")
+	setenv(t, "MANTLEMINT_COLD_INIT_DICT", "/lab/era1.dict")
 
 	_, err := NewConfig()
 
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "MANTLEMINT_COLD_INIT_DICT=/lab/era1.dict")
 	assert.Contains(t, err.Error(), "MANTLEMINT_COLD_DIR")
+}
+
+// setenv is t.Setenv (Go 1.17): it sets an environment variable for the rest
+// of the test and restores the previous value afterwards. This era builds with
+// Go 1.16.
+func setenv(t *testing.T, key, value string) {
+	t.Helper()
+	prev, had := os.LookupEnv(key)
+	if err := os.Setenv(key, value); err != nil {
+		t.Fatalf("setenv %s: %v", key, err)
+	}
+	t.Cleanup(func() {
+		if had {
+			_ = os.Setenv(key, prev)
+		} else {
+			_ = os.Unsetenv(key)
+		}
+	})
 }

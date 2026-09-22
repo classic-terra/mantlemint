@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/terra-money/mantlemint/lib/compat"
+
 	tmdb "github.com/tendermint/tm-db"
 )
 
@@ -102,9 +104,9 @@ func encodeWatermark(w Watermark) ([]byte, error) {
 	}
 	buf := make([]byte, 0, 10+3*binary.MaxVarintLen64+len(w.BlockHash)+len(w.Binary.Version)+len(w.Binary.Commit))
 	buf = append(buf, watermarkFormatV1, byte(w.Kind))
-	buf = binary.BigEndian.AppendUint64(buf, uint64(w.Height))
+	buf = compat.AppendUint64(buf, uint64(w.Height))
 	for _, field := range [][]byte{w.BlockHash, []byte(w.Binary.Version), []byte(w.Binary.Commit)} {
-		buf = binary.AppendUvarint(buf, uint64(len(field)))
+		buf = compat.AppendUvarint(buf, uint64(len(field)))
 		buf = append(buf, field...)
 	}
 	return buf, nil

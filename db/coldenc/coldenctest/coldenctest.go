@@ -4,11 +4,9 @@
 package coldenctest
 
 import (
+	"embed"
 	"fmt"
 	"math/rand"
-	"sync"
-
-	"github.com/klauspost/compress/zstd"
 )
 
 // Value returns a deterministic value of about size bytes shaped like state:
@@ -34,35 +32,30 @@ func Values(base int64, n, size int) [][]byte {
 	return out
 }
 
-var (
-	dictsMu sync.Mutex
-	dicts   = map[uint32][]byte{}
-)
+// dictionaries are zstd dictionaries built, by the helper this file used to
+// hold, with klauspost/compress v1.17.11 under Go 1.21: this era builds with
+// Go 1.16, whose klauspost/compress (v1.15.9) cannot train dictionaries. They
+// are the same bytes the tests built at run time before.
+//
+//go:embed testdata/*.dict
+var dictionaries embed.FS
+
+func fixture(name string) []byte {
+	d, err := dictionaries.ReadFile("testdata/" + name)
+	if err != nil {
+		panic(fmt.Sprintf("no test dictionary %s: %v (see testdata)", name, err))
+	}
+	return d
+}
 
 // Dictionary returns a zstd dictionary carrying id in its header, built from
-// values like Value's. The same id always returns the same bytes within a
-// process.
+// values like Value's. Only the ids the tests use exist.
 func Dictionary(id uint32) []byte {
-	dictsMu.Lock()
-	defer dictsMu.Unlock()
-	if d, ok := dicts[id]; ok {
-		return d
-	}
-	samples := Values(int64(id)*1_000_000, 256, 512)
-	var history []byte
-	for _, s := range samples[:64] {
-		history = append(history, s...)
-	}
-	d, err := zstd.BuildDict(zstd.BuildDictOptions{
-		ID:       id,
-		Contents: samples,
-		History:  history,
-		Offsets:  [3]int{1, 4, 8},
-		Level:    zstd.SpeedDefault,
-	})
-	if err != nil {
-		panic(fmt.Sprintf("cannot build test dictionary %d: %v", id, err))
-	}
-	dicts[id] = d
-	return d
+	return fixture(fmt.Sprintf("%d.dict", id))
+}
+
+// OtherDictionary returns a valid dictionary carrying id whose bytes differ
+// from Dictionary(id).
+func OtherDictionary(id uint32) []byte {
+	return fixture(fmt.Sprintf("other-%d.dict", id))
 }

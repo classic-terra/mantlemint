@@ -34,7 +34,13 @@ var (
 
 func ledgerSegmentKey(firstHeight int64) []byte {
 	key := append(append([]byte{}, ledgerPrefix...), []byte("segment/")...)
-	return binary.BigEndian.AppendUint64(key, uint64(firstHeight))
+	return append(key, uint64Bytes(uint64(firstHeight))...)
+}
+
+func uint64Bytes(v uint64) []byte {
+	b := make([]byte, 8)
+	binary.BigEndian.PutUint64(b, v)
+	return b
 }
 
 // ledgerBinary is what the ledger records about the binary that applied a
@@ -58,10 +64,12 @@ func thisLedgerBinary() ledgerBinary {
 }
 
 // sameBuild is whether two records describe the same binary. Version and
-// commit identify the mantlemint code; the modules identify what it was
-// linked against, which is what decides how blocks execute.
+// commit identify the mantlemint code; the modules it was linked against and
+// the Go toolchain that built it decide how blocks execute. The toolchain is
+// not a detail: Go 1.19 changed sort.Sort, and with it the exchange rates the
+// oracle computes before height 5,701,000.
 func (b ledgerBinary) sameBuild(o ledgerBinary) bool {
-	if b.Version != o.Version || b.Commit != o.Commit || len(b.Modules) != len(o.Modules) {
+	if b.Version != o.Version || b.Commit != o.Commit || b.Go != o.Go || len(b.Modules) != len(o.Modules) {
 		return false
 	}
 	for k, v := range b.Modules {
@@ -165,7 +173,7 @@ func (l *eraLedger) recordBlock(height int64) (bool, error) {
 	if err := l.db.Set(ledgerSegmentKey(height), rec); err != nil {
 		return false, fmt.Errorf("era ledger: writing the segment at %d: %w", height, err)
 	}
-	if err := l.db.Set(ledgerHeadKey, binary.BigEndian.AppendUint64(nil, uint64(height))); err != nil {
+	if err := l.db.Set(ledgerHeadKey, uint64Bytes(uint64(height))); err != nil {
 		return false, fmt.Errorf("era ledger: writing the head at %d: %w", height, err)
 	}
 	l.head = &seg

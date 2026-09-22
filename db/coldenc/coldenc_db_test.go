@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/klauspost/compress/zstd"
 	"github.com/stretchr/testify/assert"
@@ -344,7 +345,9 @@ func oversizedFrame(declared uint64) []byte {
 	// Descriptor: an 8-byte content size, single segment, no checksum, no
 	// dictionary.
 	f = append(f, 0xc0|0x20)
-	f = binary.LittleEndian.AppendUint64(f, declared)
+	var size [8]byte
+	binary.LittleEndian.PutUint64(size[:], declared)
+	f = append(f, size[:]...)
 	// A last raw block of one byte.
 	f = append(f, 0x01|(0<<1)|(1<<3), 0, 0, 'x')
 	return f
@@ -501,13 +504,14 @@ func benchmarkEncode(b *testing.B, size int) {
 	values := coldenctest.Values(1000, 4096, size)
 	var in, out int
 	b.ResetTimer()
+	start := time.Now()
 	for i := 0; i < b.N; i++ {
 		v := values[i%len(values)]
 		out += len(c.encode(v))
 		in += len(v)
 	}
 	b.SetBytes(int64(size))
-	b.ReportMetric(float64(b.N)/b.Elapsed().Seconds(), "values/s")
+	b.ReportMetric(float64(b.N)/time.Since(start).Seconds(), "values/s")
 	b.ReportMetric(float64(out)/float64(in), "stored/raw")
 }
 
@@ -521,13 +525,14 @@ func benchmarkDecode(b *testing.B, size int) {
 		encoded[i] = c.encode(v)
 	}
 	b.ResetTimer()
+	start := time.Now()
 	for i := 0; i < b.N; i++ {
 		if _, err := c.decode(encoded[i%len(encoded)]); err != nil {
 			b.Fatal(err)
 		}
 	}
 	b.SetBytes(int64(size))
-	b.ReportMetric(float64(b.N)/b.Elapsed().Seconds(), "values/s")
+	b.ReportMetric(float64(b.N)/time.Since(start).Seconds(), "values/s")
 }
 
 func BenchmarkEncode74B(b *testing.B)  { benchmarkEncode(b, 74) }
@@ -545,6 +550,7 @@ func BenchmarkGenesisFlush(b *testing.B) {
 			n := total / size
 			values := coldenctest.Values(5000, 4096, size)
 			b.SetBytes(int64(n * size))
+			var elapsed time.Duration
 			for i := 0; i < b.N; i++ {
 				b.StopTimer()
 				engine, err := tmdb.NewGoLevelDB("bench", b.TempDir())
@@ -552,6 +558,7 @@ func BenchmarkGenesisFlush(b *testing.B) {
 				s, err := New(engine, []Dictionary{dictionary(1)})
 				require.NoError(b, err)
 				b.StartTimer()
+				timed := time.Now()
 				batch := s.NewBatch()
 				key := make([]byte, 9)
 				key[0] = HistoryPrefix
@@ -560,12 +567,13 @@ func BenchmarkGenesisFlush(b *testing.B) {
 					require.NoError(b, batch.Set(key, values[j%len(values)]))
 				}
 				require.NoError(b, batch.WriteSync())
+				elapsed += time.Since(timed)
 				b.StopTimer()
 				require.NoError(b, batch.Close())
 				require.NoError(b, s.Close())
 				b.StartTimer()
 			}
-			b.ReportMetric(float64(n*b.N)/b.Elapsed().Seconds(), "values/s")
+			b.ReportMetric(float64(n*b.N)/elapsed.Seconds(), "values/s")
 		})
 	}
 }

@@ -15,9 +15,17 @@ type WSSubscription struct {
 	// ws is written by Subscribe and read by IsSynced and Close, which run on
 	// different goroutines: IsSynced is polled from RPC handlers while
 	// Subscribe runs on the feed's own goroutine. It is held behind an
-	// atomic.Pointer rather than a bare field for that reason.
-	ws atomic.Pointer[websocket.Conn]
+	// atomic.Value rather than a bare field for that reason (always a
+	// *websocket.Conn; atomic.Pointer[T] needs Go 1.19, and this era builds
+	// with Go 1.16).
+	ws atomic.Value
 	c  chan *BlockResult
+}
+
+// conn returns the current websocket, or nil before Subscribe stores one.
+func (ws *WSSubscription) conn() *websocket.Conn {
+	socket, _ := ws.ws.Load().(*websocket.Conn)
+	return socket
 }
 
 type handshake struct {
@@ -85,12 +93,12 @@ func (ws *WSSubscription) Subscribe(rpcIndex int) (chan *BlockResult, error) {
 // delivers blocks as they are committed, so a live connection is the whole
 // of its sync condition. Before Subscribe runs there is no connection.
 func (ws *WSSubscription) IsSynced() bool {
-	return ws.ws.Load() != nil
+	return ws.conn() != nil
 }
 
 func (ws *WSSubscription) Close() error {
 	// Close is reachable before Subscribe ever established a connection.
-	if socket := ws.ws.Load(); socket != nil {
+	if socket := ws.conn(); socket != nil {
 		return socket.Close()
 	}
 	return nil

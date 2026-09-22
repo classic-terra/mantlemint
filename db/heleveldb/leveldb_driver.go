@@ -6,7 +6,8 @@ import (
 	"math"
 	"path/filepath"
 	"sync"
-	"sync/atomic"
+
+	"github.com/terra-money/mantlemint/lib/compat"
 
 	"github.com/syndtr/goleveldb/leveldb/filter"
 	"github.com/syndtr/goleveldb/leveldb/opt"
@@ -57,7 +58,7 @@ type Driver struct {
 	// historyReads counts point reads that reach the [2] history prefix, which
 	// is what the split moves onto the cold device. Historical iteration
 	// resolves every key through Get, so it is counted there.
-	historyReads atomic.Uint64
+	historyReads compat.Uint64
 }
 
 // flushIdentity is what the cold watermark says about the batch that writes
@@ -354,7 +355,7 @@ func (d *Driver) Close() error {
 	if coldErr != nil {
 		coldErr = fmt.Errorf("closing the cold store %s: %w", d.coldPath, coldErr)
 	}
-	return errors.Join(warmErr, coldErr)
+	return compat.Join(warmErr, coldErr)
 }
 
 func (d *Driver) NewBatch(atHeight int64) hld.HeightLimitEnabledBatch {

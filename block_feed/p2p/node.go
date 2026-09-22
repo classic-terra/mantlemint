@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/terra-money/mantlemint/lib/compat"
+
 	tmcfg "github.com/tendermint/tendermint/config"
 	tmlog "github.com/tendermint/tendermint/libs/log"
 	"github.com/tendermint/tendermint/p2p"
@@ -308,7 +310,7 @@ func (n *Node) Close() error {
 		n.started = false
 	}
 
-	return errors.Join(errs...)
+	return compat.Join(errs...)
 }
 
 // NodeID is the persistent identity this node advertises.

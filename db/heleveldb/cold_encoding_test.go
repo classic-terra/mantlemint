@@ -241,11 +241,7 @@ func TestACrashBetweenTheInitDictionaryAndTheWarmTopologyIsCompletedOnTheNextSta
 // coldenctest.Dictionary(id).
 func otherDictionary(t *testing.T, id uint32) []byte {
 	t.Helper()
-	samples := coldenctest.Values(42, 64, 300)
-	d, err := zstd.BuildDict(zstd.BuildDictOptions{
-		ID: id, Contents: samples, History: bytes.Join(samples[:16], nil), Offsets: [3]int{1, 4, 8},
-	})
-	require.NoError(t, err)
+	d := coldenctest.OtherDictionary(id)
 	require.NotEqual(t, coldenctest.Dictionary(id), d)
 	return d
 }

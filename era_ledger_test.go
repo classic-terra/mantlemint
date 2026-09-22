@@ -89,9 +89,17 @@ func TestEraLedgerDistinguishesBuildsByLinkedModules(t *testing.T) {
 	h.withLedger(relinked)
 	h.applyAll(testInitialHeight+2, testInitialHeight+2)
 
+	// And the same again, built with another Go: the toolchain decides how
+	// blocks execute too.
+	rebuilt := relinked
+	rebuilt.Go = "go1.21.13"
+	h.withLedger(rebuilt)
+	h.applyAll(testInitialHeight+3, testInitialHeight+3)
+
 	_, segments := h.ledger()
-	require.Len(t, segments, 2)
+	require.Len(t, segments, 3)
 	assert.Equal(t, "v0.5.22", segments[1].Binary.Modules[coreModule].Version)
+	assert.Equal(t, "go1.21.13", segments[2].Binary.Go)
 }
 
 // The record that opens a segment is written in its block's batch, so a

@@ -30,6 +30,7 @@
 package coldenc
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"sort"
@@ -111,13 +112,21 @@ type Dictionary struct {
 // an error when the bytes do not load as a zstd dictionary. The ID is what
 // every frame compressed with the dictionary names, so it is also the ID the
 // dictionary is registered under.
+//
+// The header is read directly: the klauspost/compress this era can build with
+// Go 1.16 (v1.15.9) has no InspectDictionary. A zstd dictionary starts with the
+// magic number 0xEC30A437 and its ID, both little-endian. Whether the rest
+// loads is checked where the dictionary is given to the encoder and decoder.
 func DictionaryID(dict []byte) (uint32, error) {
-	d, err := zstd.InspectDictionary(dict)
-	if err != nil {
-		return 0, err
+	if len(dict) < 8 || binary.LittleEndian.Uint32(dict[:4]) != zstdDictMagic {
+		return 0, errors.New("not a zstd dictionary: no dictionary magic number")
 	}
-	return d.ID(), nil
+	return binary.LittleEndian.Uint32(dict[4:8]), nil
 }
+
+// zstdDictMagic is the magic number a zstd dictionary starts with (RFC 8878,
+// section 5).
+const zstdDictMagic = 0xEC30A437
 
 // isHistory reports whether key's value is enveloped.
 func isHistory(key []byte) bool {

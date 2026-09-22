@@ -10,8 +10,8 @@ import (
 // for one block, so the counts are package-level to outlive it. What a prefix
 // means is the caller's business; this package only counts the byte.
 var (
-	backupReads         [256]atomic.Uint64
-	backupReadsEmptyKey atomic.Uint64
+	backupReads         [256]uint64
+	backupReadsEmptyKey uint64
 )
 
 // BackupReadCounts is a snapshot of the backup lookups made since the process
@@ -29,18 +29,18 @@ type BackupReadCounts struct {
 func BackupReads() BackupReadCounts {
 	var c BackupReadCounts
 	for i := range backupReads {
-		c.ByPrefix[i] = backupReads[i].Load()
+		c.ByPrefix[i] = atomic.LoadUint64(&backupReads[i])
 	}
-	c.EmptyKey = backupReadsEmptyKey.Load()
+	c.EmptyKey = atomic.LoadUint64(&backupReadsEmptyKey)
 	return c
 }
 
 func countBackupRead(key []byte) {
 	if len(key) == 0 {
-		backupReadsEmptyKey.Add(1)
+		atomic.AddUint64(&backupReadsEmptyKey, 1)
 		return
 	}
-	backupReads[key[0]].Add(1)
+	atomic.AddUint64(&backupReads[key[0]], 1)
 }
 
 type HasRollbackBatch interface {
