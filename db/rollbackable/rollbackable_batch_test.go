@@ -102,6 +102,42 @@ func TestEveryWriteReadsItsKeyFromTheStoreFirst(t *testing.T) {
 	require.NoError(t, b.Close())
 }
 
+func TestANewKeyIsWrittenWithoutAReadAndRolledBackByADelete(t *testing.T) {
+	db := newTestDB(t)
+	require.NoError(t, db.Set([]byte("existing"), []byte("old")))
+	before := dump(t, db)
+
+	b := NewRollbackableBatch(db)
+	got := backupReadsDuring(func() {
+		require.NoError(t, b.SetNew([]byte("\x02new"), []byte("v")))
+		require.NoError(t, b.SetNew([]byte("\x02new"), []byte("w")))
+	})
+	rollback := b.RollbackBatch
+	assert.Empty(t, db.reads)
+	assert.Equal(t, BackupReadCounts{}, got)
+	assert.Equal(t, 2, b.RecordCount)
+	write(t, b)
+	assert.Equal(t, "w", dump(t, db)["\x02new"])
+
+	write(t, rollback)
+	assert.Equal(t, before, dump(t, db))
+}
+
+// The caller vouches that the key is new. If it was not, the rollback deletes
+// it rather than restoring it; that is the caller's contract to keep.
+func TestANewKeyThatAlreadyExistedIsDeletedByTheRollback(t *testing.T) {
+	db := newTestDB(t)
+	require.NoError(t, db.Set([]byte("k"), []byte("old")))
+
+	b := NewRollbackableBatch(db)
+	require.NoError(t, b.SetNew([]byte("k"), []byte("new")))
+	rollback := b.RollbackBatch
+	write(t, b)
+
+	write(t, rollback)
+	assert.Empty(t, dump(t, db))
+}
+
 func TestClosingTheBatchLeavesTheRollbackBatchUsable(t *testing.T) {
 	db := newTestDB(t)
 	require.NoError(t, db.Set([]byte("k"), []byte("old")))

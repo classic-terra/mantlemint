@@ -43,7 +43,7 @@ func (b *LevelBatch) Set(key, value []byte) error {
 	if err := b.batch.Set(prefixKeysForIteratorKey(key), []byte{}); err != nil {
 		return err
 	}
-	return b.batch.Set(newKey, buf)
+	return b.setHistory(newKey, buf)
 }
 
 func (b *LevelBatch) Delete(key []byte) error {
@@ -57,7 +57,26 @@ func (b *LevelBatch) Delete(key []byte) error {
 	if err := b.batch.Set(prefixKeysForIteratorKey(key), buf); err != nil {
 		return err
 	}
-	return b.batch.Set(newKey, buf)
+	return b.setHistory(newKey, buf)
+}
+
+// setHistory writes the [2] record for this batch's height without reading the
+// record's prior value, because [2] is the history a split moves onto the cold
+// device, and a backup read there costs one random read per write. The [0] and
+// [1] entries keep their read-before-write backup: they are real overwrites,
+// and their inverse needs the value they replace.
+//
+// The record key ends in this batch's height, so it is new at that height and
+// deleting it undoes it. The one exception is a record the store already holds
+// at the same height: genesis state at initial_height shares its height with
+// the first block, and a rollback that only partly landed leaves records behind.
+// Deleting those is still correct because of an invariant the sync loop keeps:
+// every rollback is followed by a process exit and a re-application of the same
+// height before any later block, and that re-application rewrites every record
+// it deleted. Restoring the prior value by reading it would make no difference
+// to the store and would put a cold read back on every write.
+func (b *LevelBatch) setHistory(key, value []byte) error {
+	return b.batch.SetNew(key, value)
 }
 
 func (b *LevelBatch) Write() error {

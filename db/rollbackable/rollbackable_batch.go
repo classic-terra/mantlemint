@@ -80,6 +80,23 @@ func (b *RollbackableBatch) backup(key []byte) error {
 	}
 }
 
+// SetNew writes key and records a Delete as its inverse, without reading the
+// store. It is for a key the caller knows the block is creating, so that
+// deleting it is the whole undo. Skipping the read matters when the key lives on
+// a slow device: the backup read would otherwise cost one random read per write.
+//
+// If the key did exist before the batch, rolling back deletes it rather than
+// restoring it. That is only correct when the caller guarantees whoever rolls
+// the batch back rewrites the key before relying on it; this package cannot
+// check that, so the caller must.
+func (b *RollbackableBatch) SetNew(key, value []byte) error {
+	b.RecordCount++
+	if err := b.RollbackBatch.Delete(key); err != nil {
+		return err
+	}
+	return b.Batch.Set(key, value)
+}
+
 func (b *RollbackableBatch) Set(key, value []byte) error {
 	if err := b.backup(key); err != nil {
 		return err
