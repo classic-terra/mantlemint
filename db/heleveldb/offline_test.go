@@ -83,3 +83,11 @@ func TestReadTopologyReportsWhatTheWarmStoreRecords(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, found, "a store written before topology existed records none")
 }
+
+// coldenc cannot import this package, so it declares the history prefix
+// itself. Were the two to differ, the encoding would envelope the wrong keys
+// and leave history raw, and nothing else would notice.
+func TestTheColdEncodingEnvelopesExactlyTheKeysTheDriverWritesHistoryUnder(t *testing.T) {
+	require.Equal(t, []byte{coldenc.HistoryPrefix}, cDataWithHeightPrefix)
+	assert.Equal(t, coldenc.HistoryPrefix, prefixDataWithHeightKey([]byte("k"))[0], "a history key does not start with the prefix the encoding envelopes")
+}

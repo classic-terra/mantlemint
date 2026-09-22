@@ -20,22 +20,27 @@ const (
 	DefaultSampleSize  = 16000
 )
 
+// The settings Train builds every dictionary with. They are exported so that
+// tools/hldratio trains with exactly these, through Train: its ratios then
+// describe the dictionaries train-dictionary produces, and a change here
+// reaches its measurements rather than leaving them describing a trainer that
+// no longer exists.
 const (
-	// trainLevel is the level a dictionary is tailored to. Values are
+	// TrainLevel is the level a dictionary is tailored to. Values are
 	// encoded at EncoderLevel, which is SpeedDefault; the dictionary is
 	// trained at SpeedBetterCompression all the same, because that is the
 	// setting every dictionary measured on era-1 data -- in hldratio and in
 	// the on-disk comparison -- was built with, and the measured ratio at
 	// SpeedDefault was the same whichever level the dictionary was built for.
-	trainLevel = zstd.SpeedBetterCompression
+	TrainLevel = zstd.SpeedBetterCompression
 
-	// trainHashBytes is the builder's minimum match length; 6 is the default
-	// of klauspost's own builddict command, and what hldratio used.
-	trainHashBytes = 6
+	// TrainHashBytes is the builder's minimum match length; 6 is the default
+	// of klauspost's own builddict command.
+	TrainHashBytes = 6
 
-	// maxTrainingValueBytes caps each training input, as builddict does, so
+	// MaxTrainingValueBytes caps each training input, as builddict does, so
 	// that one very large value does not dominate the builder's index.
-	maxTrainingValueBytes = 32 << 10
+	MaxTrainingValueBytes = 32 << 10
 )
 
 // flagLive is the first byte of a history record that holds a value, as the
@@ -72,7 +77,7 @@ func SampleHistory(db tmdb.DB, n int, seed int64) (s *HistorySample, err error) 
 	if n < 1 {
 		return nil, fmt.Errorf("a sample needs at least 1 value, not %d", n)
 	}
-	it, err := db.Iterator([]byte{historyPrefix}, []byte{historyPrefix + 1})
+	it, err := db.Iterator([]byte{HistoryPrefix}, []byte{HistoryPrefix + 1})
 	if err != nil {
 		return nil, fmt.Errorf("cannot iterate over the history: %w", err)
 	}
@@ -140,18 +145,18 @@ func Train(samples [][]byte, id uint32, maxDictSize int) ([]byte, error) {
 	}
 	inputs := make([][]byte, len(samples))
 	for i, v := range samples {
-		if len(v) > maxTrainingValueBytes {
-			v = v[:maxTrainingValueBytes]
+		if len(v) > MaxTrainingValueBytes {
+			v = v[:MaxTrainingValueBytes]
 		}
 		inputs[i] = v
 	}
 
 	d, err := build(inputs, dict.Options{
 		MaxDictSize:    maxDictSize,
-		HashBytes:      trainHashBytes,
+		HashBytes:      TrainHashBytes,
 		ZstdDictID:     id,
 		ZstdDictCompat: true,
-		ZstdLevel:      trainLevel,
+		ZstdLevel:      TrainLevel,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("training a dictionary on %d values failed: %w", len(samples), err)
@@ -187,7 +192,7 @@ func CheckLoads(id uint32, d []byte) error {
 		return fmt.Errorf("does not load into the cold encoding: %v", err)
 	}
 	defer enc.Close()
-	key := []byte{historyPrefix, 'k'}
+	key := []byte{HistoryPrefix, 'k'}
 	value := append([]byte{flagLive}, []byte("a value to check that the dictionary round-trips")...)
 	if err := enc.Set(key, value); err != nil {
 		return fmt.Errorf("cannot be checked: %v", err)

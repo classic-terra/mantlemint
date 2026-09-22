@@ -178,12 +178,12 @@ func TestTrainingIsTailoredToTheBetterLevelWithTheMeasuredSettings(t *testing.T)
 	_, err := Train(samples, 4, 1234)
 	require.NoError(t, err)
 
-	assert.Equal(t, trainLevel, got.ZstdLevel)
+	assert.Equal(t, TrainLevel, got.ZstdLevel)
 	assert.Equal(t, 6, got.HashBytes)
 	assert.Equal(t, 1234, got.MaxDictSize)
 	assert.EqualValues(t, 4, got.ZstdDictID)
 	assert.True(t, got.ZstdDictCompat)
-	assert.Len(t, inputs[len(inputs)-1], maxTrainingValueBytes, "a training input over the cap was not cut")
+	assert.Len(t, inputs[len(inputs)-1], MaxTrainingValueBytes, "a training input over the cap was not cut")
 }
 
 func TestTrainingRefusesWhatCannotMakeADictionary(t *testing.T) {

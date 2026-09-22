@@ -14,6 +14,8 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/syndtr/goleveldb/leveldb"
 	tmdb "github.com/tendermint/tm-db"
+	"github.com/terra-money/mantlemint/db/coldenc"
+	"github.com/terra-money/mantlemint/db/heleveldb"
 )
 
 // synthetic describes the database writeSynthetic builds.
@@ -75,7 +77,7 @@ func openSynthetic(t *testing.T, dir, name string) *leveldb.DB {
 	db, err := openReadOnly(dir, name)
 	require.NoError(t, err)
 	t.Cleanup(func() { db.Close() })
-	return db
+	return db.DB()
 }
 
 func findRow(t *testing.T, rows []row, codec string, dictSize int, level string) row {
@@ -215,11 +217,11 @@ func TestLockedStoreFailsFastSayingTheNodeMustBeStopped(t *testing.T) {
 
 	_, err = openReadOnly(dir, "mantlemint")
 	require.Error(t, err)
-	require.True(t, errors.Is(err, errNodeRunning), "got %v", err)
+	require.True(t, errors.Is(err, heleveldb.ErrNodeRunning), "got %v", err)
 	require.Contains(t, err.Error(), "node must be stopped")
 
 	err = run(config{dir: dir, name: "mantlemint", regime: "era-1", train: 1, eval: 1, seed: 1}, io.Discard)
-	require.True(t, errors.Is(err, errNodeRunning), "got %v", err)
+	require.True(t, errors.Is(err, heleveldb.ErrNodeRunning), "got %v", err)
 }
 
 func TestMissingStoreIsReported(t *testing.T) {
@@ -238,7 +240,7 @@ func TestNeverOffersBest(t *testing.T) {
 		require.NotEqual(t, zstd.SpeedBestCompression, l.level)
 		require.NotContains(t, strings.ToLower(l.name), "best")
 	}
-	require.NotEqual(t, zstd.SpeedBestCompression, dictTrainLevel)
+	require.NotEqual(t, zstd.SpeedBestCompression, coldenc.TrainLevel)
 }
 
 func TestRegimeIsRequired(t *testing.T) {

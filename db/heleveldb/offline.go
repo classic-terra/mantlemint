@@ -18,10 +18,14 @@ import (
 // opened at all, and the only honest advice is to stop the node.
 var ErrNodeRunning = errors.New("the mantlemint node must be stopped")
 
-// openStoreReadOnly opens <dir>/<name>.db read-only. It refuses a path that
-// holds no database rather than let goleveldb report it, and a store another
-// process holds with ErrNodeRunning.
-func openStoreReadOnly(dir, name string) (*tmdb.GoLevelDB, error) {
+// OpenStoreReadOnly opens <dir>/<name>.db read-only, as raw goleveldb: values
+// read back as the engine stores them, so a cold store's history reads as its
+// envelopes and frames, not as written. It is for tools that measure the
+// stored bytes, such as hldratio; a tool that wants history as the driver
+// reads it uses OpenHistoryReadOnly. It refuses a path that holds no database
+// rather than let goleveldb report it, or create one, and a store another
+// process holds with ErrNodeRunning. The caller must not write to it.
+func OpenStoreReadOnly(dir, name string) (*tmdb.GoLevelDB, error) {
 	path := tierPath(dir, name)
 	state, err := inspectColdPath(path)
 	if err != nil {
@@ -30,7 +34,7 @@ func openStoreReadOnly(dir, name string) (*tmdb.GoLevelDB, error) {
 	if state != coldPathDatabase {
 		return nil, fmt.Errorf("there is no database at %s", path)
 	}
-	// Lean options, as hldratio's: a read-only open writes nothing, and tm-db's
+	// Lean options: a read-only open writes nothing, and tm-db's
 	// defaults would allocate a 64 MiB write buffer for no use. Every block
 	// records its own compression, so the reader needs no compression setting.
 	db, err := tmdb.NewGoLevelDBWithOpts(name, dir, &opt.Options{ReadOnly: true, ErrorIfMissing: true})
@@ -47,7 +51,7 @@ func openStoreReadOnly(dir, name string) (*tmdb.GoLevelDB, error) {
 // records. found is false for a store that records none: an empty store, or
 // one written before stores recorded their topology.
 func ReadTopology(dir, name string) (t Topology, found bool, err error) {
-	db, err := openStoreReadOnly(dir, name)
+	db, err := OpenStoreReadOnly(dir, name)
 	if err != nil {
 		return Topology{}, false, err
 	}
@@ -77,7 +81,7 @@ func ReadTopology(dir, name string) (t Topology, found bool, err error) {
 // It refuses the warm store of a two-store database, which holds no history,
 // naming why. Closing the returned store closes the goleveldb beneath.
 func OpenHistoryReadOnly(dir, name string) (tmdb.DB, error) {
-	db, err := openStoreReadOnly(dir, name)
+	db, err := OpenStoreReadOnly(dir, name)
 	if err != nil {
 		return nil, err
 	}

@@ -24,20 +24,22 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
-	"syscall"
 	"time"
 
 	"github.com/golang/snappy"
-	"github.com/klauspost/compress/dict"
 	"github.com/klauspost/compress/zstd"
 	"github.com/syndtr/goleveldb/leveldb"
 	"github.com/syndtr/goleveldb/leveldb/opt"
 	"github.com/syndtr/goleveldb/leveldb/util"
+	tmdb "github.com/tendermint/tm-db"
+	"github.com/terra-money/mantlemint/db/coldenc"
+	"github.com/terra-money/mantlemint/db/heleveldb"
 )
 
 // historyPrefix is the first byte of every history record:
-// `[2] + key + height(8)`. It matches cDataWithHeightPrefix in db/heleveldb.
-const historyPrefix = 0x02
+// `[2] + key + height(8)`. It is the prefix the cold encoding envelopes, which
+// a test in db/heleveldb holds equal to the driver's.
+const historyPrefix = coldenc.HistoryPrefix
 
 // Record flags, the first byte of a stored `[2]` value.
 const (
@@ -62,16 +64,11 @@ var levels = []namedLevel{
 // dictSizes are the dictionary sizes the tool trains.
 var dictSizes = []int{16 << 10, 112 << 10, 512 << 10}
 
+// Dictionaries are trained through coldenc.Train, with the settings
+// train-dictionary uses (coldenc.TrainLevel, TrainHashBytes and
+// MaxTrainingValueBytes), so the ratios measured here describe the
+// dictionaries production builds. Only the dictionary size varies.
 const (
-	// dictHashBytes is the builder's minimum match length; 6 is the default
-	// of klauspost's own builddict command.
-	dictHashBytes = 6
-	// dictTrainLevel tailors every dictionary to `better`, the level KTD8
-	// chooses. SpeedBestCompression makes the builder itself take minutes.
-	dictTrainLevel = zstd.SpeedBetterCompression
-	// dictMaxSampleBytes caps each training input, as builddict does, so one
-	// very large value does not dominate the builder's index.
-	dictMaxSampleBytes = 32 << 10
 	// dictIDBase gives each dictionary a fixed ID of four bytes, so that the
 	// frame header is the size a production dictionary's would be and the
 	// results are reproducible.
@@ -148,7 +145,7 @@ func run(cfg config, w io.Writer) error {
 	}
 	defer db.Close()
 
-	set, err := sample(db, cfg.train, cfg.eval, cfg.seed)
+	set, err := sample(db.DB(), cfg.train, cfg.eval, cfg.seed)
 	if err != nil {
 		return err
 	}
@@ -157,29 +154,14 @@ func run(cfg config, w io.Writer) error {
 	return nil
 }
 
-// errNodeRunning is returned when another process holds the store's LOCK.
-var errNodeRunning = errors.New("the mantlemint node must be stopped")
-
-// openReadOnly opens <dir>/<name>.db read-only. goleveldb still takes a
-// shared LOCK on a read-only open, so a store a running node holds cannot be
-// opened at all; that case fails at once with a message saying so.
-func openReadOnly(dir, name string) (*leveldb.DB, error) {
-	path := filepath.Join(dir, name+".db")
-	fi, err := os.Stat(path)
-	if err != nil {
-		return nil, fmt.Errorf("no store at %s: %w", path, err)
-	}
-	if !fi.IsDir() {
-		return nil, fmt.Errorf("%s is not a leveldb directory", path)
-	}
-	db, err := leveldb.OpenFile(path, &opt.Options{ReadOnly: true, ErrorIfMissing: true})
-	if err != nil {
-		if errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EWOULDBLOCK) {
-			return nil, fmt.Errorf("%s is locked by another process: %w before hldratio can read it (goleveldb takes the LOCK even for a read-only open)", path, errNodeRunning)
-		}
-		return nil, fmt.Errorf("open %s read-only: %w", path, err)
-	}
-	return db, nil
+// openReadOnly opens <dir>/<name>.db read-only through the node's own
+// read-only open, which reads the RAW stored values -- the bytes this tool
+// measures, envelopes included on a cold store -- and does not decode them.
+// goleveldb still takes a shared LOCK on a read-only open, so a store a
+// running node holds cannot be opened at all; that case fails at once with
+// heleveldb.ErrNodeRunning, whose message says the node must be stopped.
+func openReadOnly(dir, name string) (*tmdb.GoLevelDB, error) {
+	return heleveldb.OpenStoreReadOnly(dir, name)
 }
 
 // counts describes every `[2]` record in the store, not only the sample.
@@ -301,9 +283,6 @@ func measure(set *sampleSet) []row {
 	var trainLive [][]byte
 	for _, v := range set.train {
 		if isLive(v) {
-			if len(v) > dictMaxSampleBytes {
-				v = v[:dictMaxSampleBytes]
-			}
 			trainLive = append(trainLive, v)
 		}
 	}
@@ -340,17 +319,15 @@ func measure(set *sampleSet) []row {
 	return rows
 }
 
+// trainDict trains through coldenc.Train, the trainer train-dictionary uses:
+// the same builder settings, the same cap on each input, and the same
+// recovery from a builder panic, which on uniform input is a measured failure
+// and here becomes an error row rather than a crash.
 func trainDict(samples [][]byte, size int, id uint32) ([]byte, error) {
 	if len(samples) == 0 {
 		return nil, errors.New("no live records in the training sample")
 	}
-	d, err := dict.BuildZstdDict(samples, dict.Options{
-		MaxDictSize:    size,
-		HashBytes:      dictHashBytes,
-		ZstdDictID:     id,
-		ZstdDictCompat: true,
-		ZstdLevel:      dictTrainLevel,
-	})
+	d, err := coldenc.Train(samples, id, size)
 	if err != nil {
 		return nil, fmt.Errorf("train %d KiB dictionary: %w", size>>10, err)
 	}
@@ -503,8 +480,8 @@ func writeReport(w io.Writer, cfg config, set *sampleSet, rows []row) {
 	fmt.Fprintf(w, "  - other (unknown flag or malformed marker): %d (avg %.1f B)\n", c.other, avg(c.bytesOther, c.other))
 	fmt.Fprintf(w, "- sample: train %d records (%d live, used to train), eval %d records (%d live, avg %.1f B), disjoint\n",
 		len(set.train), trainLive, len(set.eval), evalLive, avg(int64(evalLiveBytes), int64(evalLive)))
-	fmt.Fprintf(w, "- dictionaries trained at level better, HashBytes %d, training inputs capped at %d KiB; zstd frames without CRC, one value per frame (EncodeAll)\n",
-		dictHashBytes, dictMaxSampleBytes>>10)
+	fmt.Fprintf(w, "- dictionaries trained at level %s, HashBytes %d, training inputs capped at %d KiB; zstd frames without CRC, one value per frame (EncodeAll)\n",
+		trainLevelName(), coldenc.TrainHashBytes, coldenc.MaxTrainingValueBytes>>10)
 	fmt.Fprintf(w, "- snappy is per value, a proxy only: goleveldb compresses whole 4 KiB blocks, whose on-disk factor the footprint research measured at ~0.774\n")
 	fmt.Fprintf(w, "- replaces the research proxy 2.13 (112 KiB, better), which was measured on current-era IAVL-node values, a different regime\n\n")
 
@@ -525,4 +502,14 @@ func writeReport(w io.Writer, cfg config, set *sampleSet, rows []row) {
 			mbps(r.origLive, r.encode), mbps(r.origLive, r.decode))
 	}
 	fmt.Fprintf(w, "\nregime: %s. live = flag-0 records; all = every non-empty eval record; overlay = 1 envelope byte plus the smaller of encoded and raw, over all; MB/s over live original bytes, one core.\n", cfg.regime)
+}
+
+// trainLevelName names coldenc.TrainLevel as the report names levels.
+func trainLevelName() string {
+	for _, l := range levels {
+		if l.level == coldenc.TrainLevel {
+			return l.name
+		}
+	}
+	return coldenc.TrainLevel.String()
 }

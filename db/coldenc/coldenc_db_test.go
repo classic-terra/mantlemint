@@ -41,7 +41,7 @@ func reopen(t *testing.T, engine tmdb.DB, dicts ...Dictionary) *DB {
 	return s
 }
 
-func hkey(s string) []byte { return append([]byte{historyPrefix}, s...) }
+func hkey(s string) []byte { return append([]byte{HistoryPrefix}, s...) }
 
 func stored(t *testing.T, engine tmdb.DB, key []byte) []byte {
 	t.Helper()
@@ -554,7 +554,7 @@ func BenchmarkGenesisFlush(b *testing.B) {
 				b.StartTimer()
 				batch := s.NewBatch()
 				key := make([]byte, 9)
-				key[0] = historyPrefix
+				key[0] = HistoryPrefix
 				for j := 0; j < n; j++ {
 					binary.BigEndian.PutUint64(key[1:], uint64(j))
 					require.NoError(b, batch.Set(key, values[j%len(values)]))

@@ -46,9 +46,11 @@ const (
 	EnvelopeZstd byte = 0x01
 )
 
-// historyPrefix is the first byte of every history key, the only keys whose
-// values are enveloped.
-const historyPrefix byte = 0x02
+// HistoryPrefix is the first byte of every history key, the only keys whose
+// values are enveloped. It is the driver's cDataWithHeightPrefix, declared
+// here again because coldenc must not import the driver above it; a test in
+// db/heleveldb holds the two equal.
+const HistoryPrefix byte = 0x02
 
 // EncoderLevel is the zstd level values are compressed at. KTD8 chose
 // SpeedBetterCompression from current-era values of about a kilobyte. On era-1
@@ -119,7 +121,7 @@ func DictionaryID(dict []byte) (uint32, error) {
 
 // isHistory reports whether key's value is enveloped.
 func isHistory(key []byte) bool {
-	return len(key) > 0 && key[0] == historyPrefix
+	return len(key) > 0 && key[0] == HistoryPrefix
 }
 
 // --- the codec --------------------------------------------------------------
