@@ -1,15 +1,24 @@
 #!/usr/bin/make -f
 
-# This branch builds the era-1 binary of the genesis sync: terra core v0.5.x,
-# tendermint 0.34, cosmos-sdk 0.44. It is built once and carried to a machine
-# that has no checkout, so the identity is stamped in rather than derived at
-# runtime.
-ERA := v0.5.x
+# This branch builds the era binary of the genesis sync for terra core
+# v0.5.5-oracle, the version columbus-5 launched with: its cosmos-sdk,
+# tendermint and wasmvm are pinned in go.mod to exactly what that release
+# linked. It is built once and carried to a machine that has no checkout, so
+# the identity is stamped in rather than derived at runtime.
+#
+# ERA and WASMVM are read from go.mod, never written here: the era a binary
+# executes is the core version it links, and a label that is not derived
+# from the build can disagree with it (the branch this one came from said
+# "v0.5.x" and linked v0.5.22).
+ERA := $(shell awk '$$1 == "github.com/terra-money/core" && $$2 == "=>" {print $$NF}' go.mod)
+WASMVM := $(shell awk '$$1 == "github.com/CosmWasm/wasmvm" {print $$2}' go.mod)
 VERSION := $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 COMMIT := $(shell git log -1 --format='%H' 2>/dev/null || echo unknown)
 GO_VERSION := $(shell grep -E '^go [0-9]+\.[0-9]+' go.mod | cut -d ' ' -f 2)
 DOCKER := $(shell which docker)
 BUILDDIR ?= $(CURDIR)/build
+
+BINARY := mantlemint-$(ERA)-$(shell git rev-parse --short=7 HEAD 2>/dev/null || echo unknown)
 
 LDFLAGS := -X main.Version=$(VERSION) -X main.Commit=$(COMMIT)
 
@@ -31,17 +40,22 @@ build-static:
 	$(DOCKER) buildx build \
 		--build-arg GIT_VERSION=$(VERSION) \
 		--build-arg GIT_COMMIT=$(COMMIT) \
+		--build-arg WASMVM_VERSION=$(WASMVM) \
 		--tag terramoney/mantlemint:era-$(ERA) \
 		--load \
 		-f Dockerfile .
 	$(DOCKER) rm -f mantlemint-era-extract || true
 	$(DOCKER) create --name mantlemint-era-extract terramoney/mantlemint:era-$(ERA)
-	$(DOCKER) cp mantlemint-era-extract:/usr/local/bin/mantlemint $(BUILDDIR)/mantlemint-era-$(ERA)
+	$(DOCKER) cp mantlemint-era-extract:/usr/local/bin/mantlemint $(BUILDDIR)/$(BINARY)
 	$(DOCKER) rm -f mantlemint-era-extract
-	@echo "built $(BUILDDIR)/mantlemint-era-$(ERA) from $(COMMIT)"
+	cd $(BUILDDIR) && sha256sum $(BINARY) > $(BINARY).sha256
+	go version -m $(BUILDDIR)/$(BINARY) > $(BUILDDIR)/$(BINARY).buildinfo
+	@echo "built $(BUILDDIR)/$(BINARY) (era $(ERA), wasmvm $(WASMVM)) from $(COMMIT)"
 
 version:
 	@echo "era     $(ERA)"
+	@echo "wasmvm  $(WASMVM)"
+	@echo "binary  $(BINARY)"
 	@echo "version $(VERSION)"
 	@echo "commit  $(COMMIT)"
 	@echo "go      $(GO_VERSION)"
