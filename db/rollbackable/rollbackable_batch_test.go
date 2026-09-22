@@ -1,0 +1,114 @@
+package rollbackable
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	tmdb "github.com/tendermint/tm-db"
+)
+
+// readRecorder records every key read through it, so a test can see which
+// reads a write costs.
+type readRecorder struct {
+	tmdb.DB
+	reads []string
+}
+
+func (r *readRecorder) Get(key []byte) ([]byte, error) {
+	r.reads = append(r.reads, string(key))
+	return r.DB.Get(key)
+}
+
+func newTestDB(t *testing.T) *readRecorder {
+	t.Helper()
+	db, err := tmdb.NewGoLevelDB("test", t.TempDir())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	return &readRecorder{DB: db}
+}
+
+func dump(t *testing.T, db tmdb.DB) map[string]string {
+	t.Helper()
+	it, err := db.Iterator(nil, nil)
+	require.NoError(t, err)
+	defer it.Close()
+	out := map[string]string{}
+	for ; it.Valid(); it.Next() {
+		out[string(it.Key())] = string(it.Value())
+	}
+	return out
+}
+
+func write(t *testing.T, b tmdb.Batch) {
+	t.Helper()
+	require.NoError(t, b.WriteSync())
+	require.NoError(t, b.Close())
+}
+
+func TestTheRollbackBatchUndoesEveryKindOfWrite(t *testing.T) {
+	db := newTestDB(t)
+	require.NoError(t, db.Set([]byte("overwritten"), []byte("old")))
+	require.NoError(t, db.Set([]byte("deleted"), []byte("old")))
+	require.NoError(t, db.Set([]byte("empty"), []byte{}))
+	before := dump(t, db)
+
+	b := NewRollbackableBatch(db)
+	require.NoError(t, b.Set([]byte("overwritten"), []byte("new")))
+	require.NoError(t, b.Delete([]byte("deleted")))
+	require.NoError(t, b.Set([]byte("empty"), []byte("full")))
+	require.NoError(t, b.Set([]byte("created"), []byte("new")))
+	require.NoError(t, b.Delete([]byte("never existed")))
+	rollback := b.RollbackBatch
+	write(t, b)
+
+	assert.Equal(t, map[string]string{
+		"overwritten": "new",
+		"empty":       "full",
+		"created":     "new",
+	}, dump(t, db))
+
+	write(t, rollback)
+	assert.Equal(t, before, dump(t, db))
+}
+
+// The backup is taken from the store at the time of the write, so it does not
+// see earlier writes in the same batch.
+func TestTheRollbackBatchRestoresTheValueFromBeforeTheBatch(t *testing.T) {
+	db := newTestDB(t)
+	require.NoError(t, db.Set([]byte("k"), []byte("old")))
+
+	b := NewRollbackableBatch(db)
+	require.NoError(t, b.Set([]byte("k"), []byte("a")))
+	require.NoError(t, b.Set([]byte("k"), []byte("b")))
+	rollback := b.RollbackBatch
+	write(t, b)
+
+	write(t, rollback)
+	assert.Equal(t, map[string]string{"k": "old"}, dump(t, db))
+}
+
+func TestEveryWriteReadsItsKeyFromTheStoreFirst(t *testing.T) {
+	db := newTestDB(t)
+
+	b := NewRollbackableBatch(db)
+	require.NoError(t, b.Set([]byte("a"), []byte("1")))
+	require.NoError(t, b.Delete([]byte("b")))
+	require.NoError(t, b.Set([]byte("a"), []byte("2")))
+
+	assert.Equal(t, []string{"a", "b", "a"}, db.reads)
+	assert.Equal(t, 3, b.RecordCount)
+	require.NoError(t, b.Close())
+}
+
+func TestClosingTheBatchLeavesTheRollbackBatchUsable(t *testing.T) {
+	db := newTestDB(t)
+	require.NoError(t, db.Set([]byte("k"), []byte("old")))
+
+	b := NewRollbackableBatch(db)
+	require.NoError(t, b.Set([]byte("k"), []byte("new")))
+	write(t, b)
+
+	write(t, b.RollbackBatch)
+	assert.Equal(t, map[string]string{"k": "old"}, dump(t, db))
+}

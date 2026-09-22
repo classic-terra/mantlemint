@@ -1,0 +1,103 @@
+package heleveldb
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	tmdb "github.com/tendermint/tm-db"
+)
+
+var driverModes = []struct {
+	name string
+	mode int
+}{
+	{"desc", DriverModeKeySuffixDesc},
+	{"asc", DriverModeKeySuffixAsc},
+}
+
+func newTestDriver(t *testing.T) *Driver {
+	t.Helper()
+	return newTestDriverWithMode(t, DriverModeKeySuffixDesc)
+}
+
+func newTestDriverWithMode(t *testing.T, mode int) *Driver {
+	t.Helper()
+	d, err := NewLevelDBDriver(&DriverConfig{
+		Name: "test",
+		Dir:  t.TempDir(),
+		Mode: mode,
+	})
+	assert.Nil(t, err)
+	t.Cleanup(func() { _ = d.Close() })
+	return d
+}
+
+// forEachMode runs fn against a fresh driver in every key suffix mode, because
+// both modes must answer every read the same way.
+func forEachMode(t *testing.T, fn func(t *testing.T, d *Driver)) {
+	for _, m := range driverModes {
+		m := m
+		t.Run(m.name, func(t *testing.T) {
+			fn(t, newTestDriverWithMode(t, m.mode))
+		})
+	}
+}
+
+// commitAt writes one batch at a height the way a block commit does, and
+// returns the batch that undoes it.
+func commitAt(t *testing.T, d *Driver, height int64, fn func(b *LevelBatch)) tmdb.Batch {
+	t.Helper()
+	b := NewLevelDBBatch(height, d)
+	fn(b)
+	rollback := b.RollbackBatch()
+	require.NoError(t, b.WriteSync())
+	require.NoError(t, b.Close())
+	return rollback
+}
+
+func setAt(t *testing.T, d *Driver, height int64, key, value string) tmdb.Batch {
+	t.Helper()
+	return commitAt(t, d, height, func(b *LevelBatch) {
+		require.NoError(t, b.Set([]byte(key), []byte(value)))
+	})
+}
+
+func deleteAt(t *testing.T, d *Driver, height int64, key string) tmdb.Batch {
+	t.Helper()
+	return commitAt(t, d, height, func(b *LevelBatch) {
+		require.NoError(t, b.Delete([]byte(key)))
+	})
+}
+
+func get(t *testing.T, d *Driver, height int64, key string) []byte {
+	t.Helper()
+	v, err := d.Get(height, []byte(key))
+	require.NoError(t, err)
+	return v
+}
+
+func has(t *testing.T, d *Driver, height int64, key string) bool {
+	t.Helper()
+	ok, err := d.Has(height, []byte(key))
+	require.NoError(t, err)
+	return ok
+}
+
+// rawEntries dumps every key and value in the underlying goleveldb, below the
+// height-limited layout, so a test can compare stores byte for byte.
+func rawEntries(t *testing.T, d *Driver) map[string]string {
+	t.Helper()
+	it, err := d.session.Iterator(nil, nil)
+	assert.Nil(t, err)
+	defer it.Close()
+	out := map[string]string{}
+	for ; it.Valid(); it.Next() {
+		out[string(it.Key())] = string(it.Value())
+	}
+	return out
+}
+
+func historyKey(d *Driver, key string, height int64) string {
+	return string(prefixDataWithHeightKey([]byte(key))) + string(serializeHeight(d.mode, height))
+}

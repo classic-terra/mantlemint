@@ -15,7 +15,7 @@ LDFLAGS := -X main.Version=$(VERSION) -X main.Commit=$(COMMIT)
 
 # build/ is also a directory; without .PHONY make treats "build" as up to date
 # and silently skips it after the first run.
-.PHONY: build build-static install clean version go.sum
+.PHONY: build build-static install clean version go.sum test
 
 build: go.sum
 ifeq ($(OS),Windows_NT)
@@ -48,6 +48,11 @@ version:
 
 install: go.sum
 	go install -mod=readonly -ldflags "$(LDFLAGS)" $(BUILD_FLAGS) ./
+
+# The timeout keeps a hung test from hanging the target; a deadlocked test
+# fails with a goroutine dump instead.
+test:
+	go test -mod=readonly -timeout 10m ./...
 
 go.sum: go.mod
 	@echo "--> Ensure dependencies have not been modified"
