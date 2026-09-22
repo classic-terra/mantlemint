@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha1"
 	"encoding/hex"
@@ -43,17 +44,103 @@ import (
 )
 
 // Exit codes. An operator running this unattended for weeks needs to tell the
-// three endings apart without reading the log: a clean stop, a block that would
-// not apply (which at an era boundary means "swap in the next binary"), and a
-// block source that will never produce another block.
+// endings apart without reading the log: a clean stop, a block that would not
+// apply (which at an era boundary means "swap in the next binary"), a block
+// source that will never produce another block, and a store that could not be
+// written or does not agree with the others (which means "do not swap
+// anything; find out what happened to the disks first").
+//
+// The two failure codes that matter most are kept off every value Go and its
+// libraries exit with on their own. The runtime exits with status 2 on an
+// unrecovered panic and on a fatal runtime error such as running out of
+// memory; pflag exits with 2 on a command line it cannot parse, before
+// anything is opened; log.Fatal exits with 1. exitInjectFailed used to be 2,
+// so every panic in the storage code reached the operator as "swap binaries"
+// -- and a different binary re-applying a block the storage layer failed on
+// is one of the ways orphaned history survives. Status 2 from a run that got
+// as far as applying blocks now only ever means the process crashed, and is
+// handled like exitStorageFault.
 const (
 	exitOK           = 0
 	exitError        = 1
-	exitInjectFailed = 2
 	exitFeedDied     = 3
+	exitInjectFailed = 4
+	exitStorageFault = 5
 )
 
 var errFeedDied = errors.New("the block feed stopped for good")
+
+// errReconcile marks every refusal of startup reconciliation: the block
+// archive, the cold store and the state do not describe one run that stopped
+// at a point it can resume from. It exits with exitStorageFault.
+var errReconcile = errors.New("the stores do not agree on how far the sync got")
+
+// syncStep is the step of applying a block that failed. The exit code follows
+// the step, not the error's type: a warm flush failure carries no typed error
+// at all, and it is a storage fault as much as a failed history read is.
+type syncStep int
+
+const (
+	// stepVerify is the check, before anything is written, that the block
+	// is the one the cold store already holds history for.
+	stepVerify syncStep = iota
+	stepInject
+	stepRollback
+	stepIndex
+	stepFlush
+)
+
+func (s syncStep) String() string {
+	switch s {
+	case stepVerify:
+		return "verify"
+	case stepInject:
+		return "inject"
+	case stepRollback:
+		return "rollback"
+	case stepIndex:
+		return "index"
+	case stepFlush:
+		return "flush"
+	default:
+		return fmt.Sprintf("step %d", int(s))
+	}
+}
+
+// blockError is a block that could not be applied, and the step it failed at.
+type blockError struct {
+	step   syncStep
+	height int64
+	err    error
+}
+
+func (e *blockError) Error() string { return e.err.Error() }
+func (e *blockError) Unwrap() error { return e.err }
+
+// syncExitCode maps what ended the block loop to an exit code. Only a failed
+// Inject, with the database rolled back to a height that completed, means
+// the block itself would not apply. Everything else the loop can fail at is a
+// write to a store; an error that says nothing about its step is treated the
+// same way, because "swap binaries" is the one piece of advice that can make
+// a storage fault worse.
+func syncExitCode(err error) int {
+	var failed *blockError
+	switch {
+	case err == nil:
+		return exitOK
+	case errors.Is(err, errFeedDied):
+		return exitFeedDied
+	case errors.As(err, &failed) && failed.step == stepInject:
+		return exitInjectFailed
+	default:
+		return exitStorageFault
+	}
+}
+
+// thisBinary is what the cold watermark records about the process writing it.
+func thisBinary() heleveldb.BinaryIdentity {
+	return heleveldb.BinaryIdentity{Version: Version, Commit: Commit}
+}
 
 func main() {
 	os.Exit(run())
@@ -165,6 +252,33 @@ func run() int {
 	}
 	initialHeight := genesisDoc.InitialHeight
 
+	// The indexer holds the block archive, which startup reconciliation
+	// reads, so it opens before anything is written -- including the genesis
+	// flush below.
+	indexerInstance, indexerInstanceErr := indexer.NewIndexer("indexer", mantlemintConfig.Home)
+	if indexerInstanceErr != nil {
+		log.Printf("[sync] cannot create the indexer: %v", indexerInstanceErr)
+		return exitError
+	}
+
+	indexerInstance.RegisterIndexerService("tx", tx.IndexTx)
+	indexerInstance.RegisterIndexerService("block", block.IndexBlock)
+
+	// The height marker lands in the same batch as the block record, so the
+	// two can never disagree. It is what makes the archive's extent knowable:
+	// the indexer database is snappy-wrapped and supports no iterators, so
+	// there is no way to scan for the highest key.
+	indexerInstance.RegisterIndexerService("height", indexerheight.IndexHeight)
+
+	// A cold store holding only genesis, written by another binary, is
+	// refused before the genesis flush below rewrites genesis state with this
+	// binary's. Afterwards the damage would already be done. See
+	// refuseGenesisFromAnotherBinary.
+	if err := refuseGenesisFromAnotherBinary(indexerInstance.DB(), mm.GetCurrentHeight(), ldb, thisBinary()); err != nil {
+		log.Printf("[sync] %v", err)
+		return exitStorageFault
+	}
+
 	// set target initial write height to genesis.initialHeight;
 	// this is safe as upon Inject it will be set with block.Height
 	hldb.SetWriteHeight(initialHeight)
@@ -183,8 +297,8 @@ func run() int {
 	// flush to db; this cannot be retried, so a failure ends the process
 	if rollback, flushErr := batchedOrigin.Flush(); flushErr != nil {
 		debug.PrintStack()
-		log.Printf("[sync] cannot flush the genesis state: %v", flushErr)
-		return exitError
+		log.Printf("[sync] storage fault, cannot flush the genesis state: %v", flushErr)
+		return exitStorageFault
 	} else if rollback != nil {
 		rollback.Close()
 	}
@@ -197,6 +311,16 @@ func run() int {
 
 	// initialization is done; clear write height
 	hldb.ClearWriteHeight()
+
+	// Reconciliation runs after the genesis flush. On a fresh tiered
+	// database that flush is what writes the first watermark; on any other
+	// it writes none, because the watermark already exists or the flush holds
+	// no history, so it cannot change what is compared here.
+	expectNext, reconcileErr := reconcileStorage(indexerInstance.DB(), mm.GetCurrentHeight(), ldb, initialHeight, thisBinary())
+	if reconcileErr != nil {
+		log.Printf("[sync] %v", reconcileErr)
+		return exitStorageFault
+	}
 
 	// The flushed view the p2p feed verifies commits against. It must never be
 	// mantlemint's live state: Inject writes that unguarded from another
@@ -214,27 +338,6 @@ func run() int {
 			log.Printf("[sync] closing the block feed: %v", err)
 		}
 	}()
-
-	// create indexer service
-	indexerInstance, indexerInstanceErr := indexer.NewIndexer("indexer", mantlemintConfig.Home)
-	if indexerInstanceErr != nil {
-		log.Printf("[sync] cannot create the indexer: %v", indexerInstanceErr)
-		return exitError
-	}
-
-	indexerInstance.RegisterIndexerService("tx", tx.IndexTx)
-	indexerInstance.RegisterIndexerService("block", block.IndexBlock)
-
-	// The height marker lands in the same batch as the block record, so the
-	// two can never disagree. It is what makes the archive's extent knowable:
-	// the indexer database is snappy-wrapped and supports no iterators, so
-	// there is no way to scan for the highest key.
-	indexerInstance.RegisterIndexerService("height", indexerheight.IndexHeight)
-
-	if err := reconcileArchive(indexerInstance.DB(), mm.GetCurrentHeight()); err != nil {
-		log.Printf("[sync] %v", err)
-		return exitError
-	}
 
 	abcicli, _ := appCreator.NewABCIClient()
 	rpccli := rpc.NewRpcClient(abcicli)
@@ -297,23 +400,23 @@ func run() int {
 		mm:            mm,
 		indexer:       indexerInstance,
 		chainData:     chainData,
+		expect:        expectNext,
 		invalidate:    cacheInvalidateChan,
 		report: newSyncReport(reportEvery, func() readCounts {
 			return sampleReadCounts(ldb, chainData)
 		}),
 	})
 
-	switch {
-	case syncErr == nil:
+	code := syncExitCode(syncErr)
+	switch code {
+	case exitOK:
 		log.Printf("[sync] shut down cleanly")
-		return exitOK
-	case errors.Is(syncErr, errFeedDied):
-		log.Printf("[sync] %v", syncErr)
-		return exitFeedDied
+	case exitStorageFault:
+		log.Printf("[sync] storage fault, exiting with status %d: %v", code, syncErr)
 	default:
 		log.Printf("[sync] %v", syncErr)
-		return exitInjectFailed
 	}
+	return code
 }
 
 // openDatabase opens the mantlemint database with its topology managed: the
@@ -327,7 +430,7 @@ func openDatabase(cfg config.Config) (*heleveldb.Driver, error) {
 		Name:           cfg.MantlemintDB,
 		Dir:            cfg.Home,
 		Mode:           heleveldb.DriverModeKeySuffixDesc,
-		Binary:         heleveldb.BinaryIdentity{Version: Version, Commit: Commit},
+		Binary:         thisBinary(),
 		ManageTopology: true,
 	}
 	if cfg.ColdDir != "" {
@@ -367,6 +470,22 @@ type syncLoop struct {
 	chainData     *flushedChainData
 	invalidate    chan int64
 	report        *syncReport
+
+	// expect is the block startup reconciliation found the cold store
+	// already holding history for, or nil. See expectedBlock.
+	expect *expectedBlock
+}
+
+// loopState is what one block leaves for the next.
+type loopState struct {
+	// rollback undoes the last block applied, at rollbackHeight. It is the
+	// only way back if the next block will not apply, so it is kept until
+	// the next block has.
+	rollback       tmdb.Batch
+	rollbackHeight int64
+
+	// expect is cleared by the first block that applies.
+	expect *expectedBlock
 }
 
 var _ flushNamer = (*heleveldb.Driver)(nil)
@@ -386,10 +505,10 @@ type flushNamer interface {
 // flush are two separate writes and stopping between them leaves them at
 // different heights.
 func runSyncLoop(ctx context.Context, loop syncLoop) error {
-	var rollbackBatch tmdb.Batch
+	st := &loopState{expect: loop.expect}
 	defer func() {
-		if rollbackBatch != nil {
-			rollbackBatch.Close()
+		if st.rollback != nil {
+			st.rollback.Close()
 		}
 	}()
 
@@ -419,7 +538,7 @@ func runSyncLoop(ctx context.Context, loop syncLoop) error {
 			continue
 		}
 
-		if err := applyBlock(loop, result, &rollbackBatch); err != nil {
+		if err := applyBlock(loop, result, st); err != nil {
 			return err
 		}
 	}
@@ -428,35 +547,69 @@ func runSyncLoop(ctx context.Context, loop syncLoop) error {
 // applyBlock injects one block, indexes it, and flushes the batch. The three
 // are not independent: the rollback batch from the previous block is only
 // disposed of once this one has applied, because it is the only way back.
-func applyBlock(loop syncLoop, result *blockFeeder.BlockResult, rollbackBatch *tmdb.Batch) error {
+//
+// Every failure comes back as a blockError naming the step, which is what the
+// exit code follows.
+func applyBlock(loop syncLoop, result *blockFeeder.BlockResult, st *loopState) error {
 	height := result.Block.Height
+	hash := blockHash(result)
+
+	// The second half of the check startup reconciliation began: the cold
+	// store holds history for this height from a run whose state never
+	// committed, and only now is it known which block the resumed run is
+	// about to write there. It runs before the write height is set and the
+	// batch is opened, so a refused block writes nothing.
+	if err := st.expect.verify(height, hash); err != nil {
+		return &blockError{step: stepVerify, height: height, err: err}
+	}
 
 	loop.hldb.SetWriteHeight(height)
 	if loop.flushes != nil {
-		loop.flushes.SetFlushIdentity(height, blockHash(result), false)
+		loop.flushes.SetFlushIdentity(height, hash, false)
 	}
 	loop.batchedOrigin.Open()
 
 	if injectErr := loop.mm.Inject(result.Block); injectErr != nil {
-		// Roll the previous block back, so the database is left at a height
-		// that actually completed.
-		if *rollbackBatch != nil {
-			log.Printf("[sync] rolling the previous block back")
-			if err := (*rollbackBatch).WriteSync(); err != nil {
-				log.Printf("[sync] the rollback itself failed: %v", err)
-			}
-			(*rollbackBatch).Close()
-			*rollbackBatch = nil
+		debug.PrintStack()
+
+		if st.rollback == nil {
+			return &blockError{step: stepInject, height: height, err: fmt.Errorf(
+				"block %d would not apply, which at an era boundary means this binary does not know the next upgrade: %w",
+				height, injectErr)}
 		}
 
-		debug.PrintStack()
-		return fmt.Errorf("block %d would not apply, which at an era boundary means this binary does not know the next upgrade: %w", height, injectErr)
+		// Roll the previous block back, so the database is left at a height
+		// that actually completed. On this branch that is also how an era
+		// boundary ends: the next binary resumes by applying the rolled-back
+		// block again.
+		rolledBack := st.rollbackHeight
+		log.Printf("[sync] rolling block %d back", rolledBack)
+		rollbackErr := st.rollback.WriteSync()
+		st.rollback.Close()
+		st.rollback = nil
+
+		// A failed rollback is a storage fault, whatever made the block fail.
+		// The state may be at the rolled-back height or below it, and the two
+		// stores may disagree; swapping binaries on top of that is exactly
+		// the wrong thing to do.
+		if rollbackErr != nil {
+			return &blockError{step: stepRollback, height: height, err: fmt.Errorf(
+				"block %d would not apply (%v), and rolling block %d back, to return the state to height %d, failed: %w. "+
+					"The stores may now be at different heights. Do not switch binaries: find and fix the storage fault, then restart "+
+					"this binary, whose startup reconciliation compares the block archive, the cold store and the state and says whether they can resume",
+				height, injectErr, rolledBack, rolledBack-1, rollbackErr)}
+		}
+
+		return &blockError{step: stepInject, height: height, err: fmt.Errorf(
+			"block %d would not apply, which at an era boundary means this binary does not know the next upgrade; "+
+				"block %d was rolled back, so the state is at height %d and the next binary starts by applying block %d again: %w",
+			height, rolledBack, rolledBack-1, rolledBack, injectErr)}
 	}
 
 	// The previous block is now permanent; its rollback batch is spent.
-	if *rollbackBatch != nil {
-		(*rollbackBatch).Close()
-		*rollbackBatch = nil
+	if st.rollback != nil {
+		st.rollback.Close()
+		st.rollback = nil
 	}
 
 	// The indexer holds the block archive, and it writes before the state
@@ -464,15 +617,25 @@ func applyBlock(loop syncLoop, result *blockFeeder.BlockResult, rollbackBatch *t
 	// which is what the startup reconciliation exists to notice.
 	if indexerErr := loop.indexer.Run(result.Block, result.BlockID, loop.mm.GetCurrentEventCollector()); indexerErr != nil {
 		debug.PrintStack()
-		return fmt.Errorf("block %d could not be indexed: %w", height, indexerErr)
+		return &blockError{step: stepIndex, height: height, err: fmt.Errorf(
+			"block %d could not be written to the block archive: %w", height, indexerErr)}
 	}
 
 	rollback, flushErr := loop.batchedOrigin.Flush()
 	if flushErr != nil {
 		debug.PrintStack()
-		return fmt.Errorf("block %d could not be flushed: %w", height, flushErr)
+		if rollback != nil {
+			rollback.Close()
+		}
+		// With two stores the cold half may have landed and the warm half
+		// not. That leaves the cold store one block ahead, which the next
+		// start recognises and resumes from, checking the block it re-applies.
+		return &blockError{step: stepFlush, height: height, err: fmt.Errorf(
+			"block %d could not be flushed: %w", height, flushErr)}
 	}
-	*rollbackBatch = rollback
+	st.rollback = rollback
+	st.rollbackHeight = height
+	st.expect = nil
 
 	loop.hldb.ClearWriteHeight()
 
@@ -500,7 +663,9 @@ func blockHash(result *blockFeeder.BlockResult) []byte {
 }
 
 // reconcileArchive compares how far the block archive goes against how far the
-// state goes, and refuses to continue when they cannot both be true.
+// state goes, and refuses to continue when they cannot both be true. It is the
+// whole of startup reconciliation for a database in one store; a tiered
+// database is reconciled by reconcileHeights, which adds the cold store.
 //
 // They are written at two separate points of the same loop -- the indexer
 // batch, then the state flush -- with no transaction spanning them. A crash, an
@@ -516,7 +681,7 @@ func blockHash(result *blockFeeder.BlockResult) []byte {
 func reconcileArchive(indexerDB tmdb.DB, stateHeight int64) error {
 	archiveHeight, indexed, err := indexerheight.LoadLastKnownHeight(indexerDB)
 	if err != nil {
-		return fmt.Errorf("cannot read how far the block archive goes: %w", err)
+		return fmt.Errorf("%w: cannot read how far the block archive goes: %v", errReconcile, err)
 	}
 
 	if !indexed {
@@ -536,16 +701,306 @@ func reconcileArchive(indexerDB tmdb.DB, stateHeight int64) error {
 		return nil
 	case archiveHeight > stateHeight:
 		return fmt.Errorf(
-			"the block archive is at height %d but the state is only at %d, a gap of %d blocks. The archive is written just before the state, "+
+			"%w: the block archive is at height %d but the state is only at %d, a gap of %d blocks. The archive is written just before the state, "+
 				"so one height of difference is an interrupted block; more than that means the two databases are not from the same run. "+
 				"Continuing would leave a hole in the archive that only surfaces at the end of the sync",
-			archiveHeight, stateHeight, archiveHeight-stateHeight)
+			errReconcile, archiveHeight, stateHeight, archiveHeight-stateHeight)
 	default:
 		return fmt.Errorf(
-			"the block archive is at height %d but the state is already at %d, so %d block(s) were applied without being archived. "+
+			"%w: the block archive is at height %d but the state is already at %d, so %d block(s) were applied without being archived. "+
 				"The archive is no longer a contiguous record and a later replay would stop at the hole",
-			archiveHeight, stateHeight, stateHeight-archiveHeight)
+			errReconcile, archiveHeight, stateHeight, stateHeight-archiveHeight)
 	}
+}
+
+// watermarkSource is the part of the driver reconciliation reads.
+type watermarkSource interface {
+	Tiered() bool
+	Watermark() (heleveldb.Watermark, bool, error)
+}
+
+var _ watermarkSource = (*heleveldb.Driver)(nil)
+
+// storeHeights is how far each store goes, as startup finds them.
+type storeHeights struct {
+	// archive is the block archive's height; archived is false when it has
+	// none, which is a fresh archive or one written before the height marker.
+	archive  int64
+	archived bool
+
+	// watermark is the cold store's; found is false when it has none.
+	watermark heleveldb.Watermark
+	found     bool
+
+	// state is the warm state's height: the last block that committed, or
+	// initial_height-1 when none has.
+	state int64
+}
+
+// String names all three heights, which every refusal quotes: they are what
+// an operator acts on.
+func (h storeHeights) String() string {
+	archive := "empty"
+	if h.archived {
+		archive = fmt.Sprintf("at height %d", h.archive)
+	}
+	cold := "has no watermark"
+	if h.found {
+		cold = fmt.Sprintf("at height %d (%s watermark)", h.watermark.Height, h.watermark.Kind)
+	}
+	return fmt.Sprintf("block archive %s, cold store %s, state at height %d", archive, cold, h.state)
+}
+
+func describeBinary(b heleveldb.BinaryIdentity) string {
+	return fmt.Sprintf("version %q commit %q", b.Version, b.Commit)
+}
+
+// expectedBlock is the block the cold store already holds history for, one
+// height above the state, because a run committed the block's cold half and
+// then stopped before its warm half. The resumed run applies that height
+// again, and it must write exactly the same records there: history the
+// crashed run wrote and the resumed run does not would never be overwritten,
+// and would answer historical queries with no error. The same binary applying
+// the same block writes the same records; anything else might not.
+//
+// The check has two halves because the two facts are known at different
+// times. Which binary is running is known at startup, and reconcileHeights
+// refuses a different one before anything is fetched. Which block the resumed
+// run applies is only known when the feed delivers it, so applyBlock calls
+// verify with it, before it opens a batch.
+type expectedBlock struct {
+	height int64
+	hash   []byte
+
+	// heights is what startup found, for the refusal message.
+	heights storeHeights
+}
+
+// verify refuses a block that is not the one expected. A nil expectation
+// accepts every block.
+func (e *expectedBlock) verify(height int64, hash []byte) error {
+	if e == nil {
+		return nil
+	}
+	if height != e.height {
+		return fmt.Errorf(
+			"%w: at startup (%v) the cold store held history for block %d with hash %X from a run whose state never committed, "+
+				"so the first block applied has to be %d, but the block source delivered %d. Nothing was written for it. "+
+				"This is a fault in the block source or in how it was started; restart this binary",
+			errReconcile, e.heights, e.height, e.hash, e.height, height)
+	}
+	if !bytes.Equal(hash, e.hash) {
+		return fmt.Errorf(
+			"%w: block %d has hash %X, but the cold store already holds history for block %d with hash %X, written by a run whose state "+
+				"never committed (at startup: %v). Applying a different block at that height would leave the records only the first block "+
+				"wrote, and they would answer historical queries wrongly with no error. Nothing was written for block %d. "+
+				"Find out which block is canonical: if the block source is serving the wrong one, point it at a source that serves hash %X "+
+				"and restart; if the history at %d is from the wrong block, it cannot be repaired in place -- restore all three stores "+
+				"from one backup taken below height %d, or sync again",
+			errReconcile, height, hash, e.height, e.hash, e.heights, height, e.hash, e.height, e.height)
+	}
+	return nil
+}
+
+// reconcileStorage reconciles the stores run() opened. A database in one
+// store has no cold watermark and is reconciled as it always was, by the
+// archive and the state alone. A tiered database is reconciled on all three
+// heights, and may come back with the block the first applied block must be.
+func reconcileStorage(
+	indexerDB tmdb.DB,
+	stateHeight int64,
+	cold watermarkSource,
+	initialHeight int64,
+	binary heleveldb.BinaryIdentity,
+) (*expectedBlock, error) {
+	if cold == nil || !cold.Tiered() {
+		return nil, reconcileArchive(indexerDB, stateHeight)
+	}
+
+	heights, err := readStoreHeights(indexerDB, stateHeight, cold)
+	if err != nil {
+		return nil, err
+	}
+	log.Printf("[sync] %v", heights)
+
+	return reconcileHeights(heights, initialHeight, binary)
+}
+
+func readStoreHeights(indexerDB tmdb.DB, stateHeight int64, cold watermarkSource) (storeHeights, error) {
+	archive, archived, err := indexerheight.LoadLastKnownHeight(indexerDB)
+	if err != nil {
+		return storeHeights{}, fmt.Errorf("%w: cannot read how far the block archive goes (state at height %d): %v", errReconcile, stateHeight, err)
+	}
+	w, found, err := cold.Watermark()
+	if err != nil {
+		return storeHeights{}, fmt.Errorf("%w: cannot read the cold store's watermark (block archive at height %d, state at height %d): %v",
+			errReconcile, archive, stateHeight, err)
+	}
+	return storeHeights{archive: archive, archived: archived, watermark: w, found: found, state: stateHeight}, nil
+}
+
+// reconcileHeights decides whether a tiered database can resume, from the
+// block archive's height A, the cold watermark's height C and the state's
+// height S. Each block is written in that order -- archive, cold, state --
+// and a rollback undoes the state before the cold store, so every point a run
+// can stop at satisfies A >= C >= S and A - S <= 1:
+//
+//	A      C       S    verdict
+//	empty  S, S+1  any  resume: a fresh archive, or one from before the marker
+//	empty  other   any  refuse: the tiers disagree
+//	S      S       S    resume
+//	S+1    S       S    resume, applying S+1 again
+//	S+1    S+1     S    resume only if the block applied at S+1 is the one the
+//	                    cold store holds and this is the binary that wrote it
+//	any    < S     any  refuse: history hole at (C, S]
+//	any    > S+1   any  refuse: different runs, or a lost rollback half
+//	< C    any     any  refuse: the write order was inverted
+//	> S+1 or < S        refuse: the archive rule, as for one store
+//
+// The cold store one height ahead is checked whatever the archive says: an
+// empty archive does not make the history at S+1 any less likely to be left
+// behind by a different block.
+//
+// A database where no block has committed has an empty archive, the genesis
+// marker at initial_height and the state at initial_height-1, which is the
+// first row. The block check is waived for the genesis marker. The records
+// at initial_height are genesis state, which every restart writes again, and
+// the chain's first block shares their height -- but no block's history is
+// among them: a block's flush replaces the marker in the same atomic write as
+// its history, so while the marker is there, no block's cold half has
+// landed, and there is nothing a different first block could leave behind.
+// The same holds when the archive already has the first block, which is a
+// crash during that block's flush. The binary check is not waived, because
+// another binary's genesis can differ.
+func reconcileHeights(h storeHeights, initialHeight int64, binary heleveldb.BinaryIdentity) (*expectedBlock, error) {
+	A, C, S := h.archive, h.watermark.Height, h.state
+
+	// The archive rule, unchanged from one store.
+	if h.archived && A > S+1 {
+		return nil, fmt.Errorf(
+			"%w: %v. The block archive is %d heights ahead of the state. Each block is archived just before its history and its state, "+
+				"so one height of difference is an interrupted block; more means the stores are not from the same run, and continuing "+
+				"would leave a hole in the archive that only surfaces at the end of the sync. Restore all three stores from one backup, or sync again",
+			errReconcile, h, A-S)
+	}
+	if h.archived && A < S {
+		return nil, fmt.Errorf(
+			"%w: %v. %d block(s) were applied to the state without being archived, so the archive is no longer a contiguous record "+
+				"and a later replay would stop at the hole. Restore all three stores from one backup, or sync again",
+			errReconcile, h, S-A)
+	}
+
+	if !h.found {
+		return nil, fmt.Errorf(
+			"%w: %v. Every tiered database writes a watermark to its cold store with its genesis state, so this cold store is not the one "+
+				"this state was written with, or it has lost its watermark. Check that MANTLEMINT_COLD_DIR names this database's cold store; "+
+				"if it does, restore both stores from one backup, or sync again",
+			errReconcile, h)
+	}
+
+	if h.archived && A < C {
+		return nil, fmt.Errorf(
+			"%w: %v. The cold store holds history beyond the block archive, but each block is archived before its history is written, "+
+				"so the write order was inverted: one of the stores was replaced or restored from a different point than the other. "+
+				"Restore all three stores from one backup, or sync again",
+			errReconcile, h)
+	}
+	if C < S {
+		return nil, fmt.Errorf(
+			"%w: %v. History ends at height %d but the state is at %d, so heights %d to %d have state and no history, and historical "+
+				"queries there would be answered wrongly with no error. History is written before state, so no crash leaves this; the cold "+
+				"store is older than the state, or from another run. Restore both stores from one backup, or sync again",
+			errReconcile, h, C, S, C+1, S)
+	}
+	if C > S+1 {
+		return nil, fmt.Errorf(
+			"%w: %v. The cold store is %d heights ahead of the state. History is written at most one block ahead of the state, and a "+
+				"rollback undoes the state before the history, so the stores are from different runs, or a rollback's cold half was lost. "+
+				"Restore both stores from one backup, or sync again",
+			errReconcile, h, C-S)
+	}
+
+	if C == S {
+		if h.archived && A == S+1 {
+			log.Printf("[sync] the archive is one height ahead of the cold store and the state, which is the expected crash window; height %d will be applied again", A)
+		}
+		return nil, nil
+	}
+
+	// C == S+1: the cold store holds history for a block whose state never
+	// committed.
+	w := h.watermark
+	switch w.Kind {
+	case heleveldb.WatermarkGenesis:
+		if w.Height != initialHeight {
+			return nil, fmt.Errorf(
+				"%w: %v. The cold store's genesis marker is at height %d, but this genesis document's initial height is %d, "+
+					"so the cold store holds genesis state for another chain or another genesis. Check GENESIS_PATH and MANTLEMINT_COLD_DIR",
+				errReconcile, h, w.Height, initialHeight)
+		}
+		if err := sameBinaryWroteGenesis(h, binary); err != nil {
+			return nil, err
+		}
+		log.Printf("[sync] no block has committed yet; the cold store holds genesis state at height %d, written by this binary", w.Height)
+		return nil, nil
+
+	case heleveldb.WatermarkBlock:
+		if w.Binary != binary {
+			return nil, fmt.Errorf(
+				"%w: %v. The cold store holds history for block %d (hash %X), written by %s, whose state never committed. "+
+					"This binary is %s. A different binary can write a different set of records at that height, and the ones only the first "+
+					"binary wrote would survive the resume and answer historical queries wrongly with no error. Restart with %s to finish "+
+					"block %d, and switch binaries only after it has committed",
+				errReconcile, h, w.Height, w.BlockHash, describeBinary(w.Binary), describeBinary(binary), describeBinary(w.Binary), w.Height)
+		}
+		log.Printf("[sync] the cold store is one block ahead of the state, at height %d (hash %X); the block applied there has to be the same one", w.Height, w.BlockHash)
+		return &expectedBlock{height: w.Height, hash: append([]byte(nil), w.BlockHash...), heights: h}, nil
+
+	default:
+		return nil, fmt.Errorf(
+			"%w: %v. The cold store is one height ahead of the state, but its watermark was written by a rollback and does not say which "+
+				"block or which binary wrote the history at height %d, so a resumed run cannot check that it would write the same records there. "+
+				"Restore both stores from one backup taken below height %d, or sync again",
+			errReconcile, h, C, C)
+	}
+}
+
+// sameBinaryWroteGenesis refuses a cold store holding only genesis state that
+// another binary wrote.
+func sameBinaryWroteGenesis(h storeHeights, binary heleveldb.BinaryIdentity) error {
+	if h.watermark.Binary == binary {
+		return nil
+	}
+	return fmt.Errorf(
+		"%w: %v. No block has committed, and the cold store holds genesis state written by %s. This binary is %s. "+
+			"Genesis is written again on every start until a block commits, and another binary's genesis can differ: the records only one "+
+			"of them wrote would survive, in the state and in its history. Restart with %s, or delete the state, the cold store and the "+
+			"block archive and start again from genesis; only genesis is lost",
+		errReconcile, h, describeBinary(h.watermark.Binary), describeBinary(binary), describeBinary(h.watermark.Binary))
+}
+
+// refuseGenesisFromAnotherBinary is the binary check for a database where no
+// block has committed, made before the startup genesis flush rather than
+// after it. The rest of reconciliation can wait until after that flush,
+// because on a database with a committed block it writes nothing. Here it
+// writes genesis state again -- current values as well as history -- and a
+// different binary's genesis would already have mixed into both by the time
+// reconcileHeights refused it.
+//
+// A genesis watermark means no block's cold half has committed: every block
+// flush replaces it.
+func refuseGenesisFromAnotherBinary(indexerDB tmdb.DB, stateHeight int64, cold watermarkSource, binary heleveldb.BinaryIdentity) error {
+	if cold == nil || !cold.Tiered() {
+		return nil
+	}
+	heights, err := readStoreHeights(indexerDB, stateHeight, cold)
+	if err != nil {
+		return err
+	}
+	if !heights.found || heights.watermark.Kind != heleveldb.WatermarkGenesis {
+		return nil
+	}
+	return sameBinaryWroteGenesis(heights, binary)
 }
 
 // feedDeath exposes a feed's terminal channel when it has one. Only the p2p

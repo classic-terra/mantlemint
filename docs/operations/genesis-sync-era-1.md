@@ -149,13 +149,31 @@ mantlemint's own rollback layer moves it by about 5%.
 | code | meaning | what to do |
 | --- | --- | --- |
 | 0 | clean shutdown | nothing; SIGTERM was honoured between blocks |
-| 1 | configuration or startup failure | read the message; it names the variable |
-| 2 | a block would not apply | most likely an era boundary — swap in the next era binary |
+| 1 | configuration or startup failure | read the message; it names the variable. A refused pairing of stores (`MANTLEMINT_COLD_DIR` set or unset against what the database records) is here too |
+| 2 | **the process crashed** — a Go panic or a fatal runtime error, such as running out of memory | handle exactly like 5. Do not swap binaries. Read the panic at the end of the log, fix what caused it, restart this binary |
 | 3 | the block feed stopped for good | the peer set can no longer serve this height |
+| 4 | a block would not apply, and the previous block was rolled back cleanly | most likely an era boundary — swap in the next era binary |
+| 5 | **storage fault** — a store could not be written (history, state or block archive), a rollback failed, or at startup the stores do not agree on how far the sync got | do not swap binaries. Read the message: it names the step, the heights and what to do. Fix the fault, then restart this same binary |
 
-Code 2 is the expected ending of a successful era run. The binary stops at the
-first block whose execution it does not know, which is precisely where the next
-era's binary takes over on the same database.
+**The value of "a block would not apply" changed from 2 to 4.** Any
+automation that swaps binaries on status 2 must be changed to key on 4, and
+must treat 2 as a crash. Go's runtime exits with 2 on every unrecovered panic,
+so under the old numbering a panic in the storage code told the operator to
+swap binaries — and a different binary re-applying a block the storage layer
+failed on is one of the ways the history store ends up holding records no
+block wrote. (Status 2 before anything is logged can also be a command line
+`pflag` could not parse; the message says so.)
+
+A process killed by the kernel's OOM killer does not exit with any of these:
+the shell reports 137 (128 + SIGKILL). Treat it like 2.
+
+Code 4 is the expected ending of a successful era run. The binary stops at the
+first block whose execution it does not know, rolls the block before it back,
+and exits; the next era's binary takes over on the same database by applying
+that rolled-back block again. If the rollback itself fails, the exit is 5,
+not 4, and the message names the block that failed and the heights the
+rollback was moving between: the stores may then be at different heights,
+and a different binary is the wrong thing to start.
 
 Shutdown is only ever taken between blocks. A `SIGTERM` mid-block completes
 that block first, because the archive and the state are written at two separate
@@ -167,11 +185,73 @@ points and stopping between them leaves them at different heights.
 
 Restarting picks up where the database left off; nothing needs to be passed.
 
-At startup the binary compares how far the block archive goes against how far
-the state goes and prints both. One height of difference is the interrupted
-block and resumes normally. Anything else refuses to start, naming both heights
-— an archive that is not a contiguous record cannot be replayed later, and
-guessing which of the two is right hides the hole until the end of the run.
+At startup the binary compares how far each store goes and prints them. Each
+block is written in a fixed order — the block archive, then the history store
+(when `MANTLEMINT_COLD_DIR` is set), then the state — and a rollback undoes the
+state before the history. So a run that stopped anywhere, cleanly or not,
+leaves the archive at most one height ahead of the state and the history store
+between the two. Those states resume. Anything else refuses to start with
+status 5, and the message names all three heights: the block archive (A), the
+history store's watermark (C) and the state (S).
+
+With one store there is no C, and only the archive and the state are compared,
+as before.
+
+### What resumes
+
+| archive A | history C | state S | what happens |
+| --- | --- | --- | --- |
+| S | S | S | resumes |
+| S+1 | S | S | resumes; block S+1 is applied again (a crash between the archive and the history, or an era boundary's rollback) |
+| S+1 | S+1 | S | resumes; block S+1 is applied again, **checked** (below) |
+| empty | S or S+1 | any | resumes; a fresh archive. S+1 is checked the same way |
+
+A database where no block has committed yet — the 37 minutes of the first
+block — has an empty archive, the history store's *genesis marker* at
+4,724,001 and the state at 4,724,000. It resumes: genesis is written again
+with the same binary and the first block is fetched again.
+
+### The check at S+1
+
+When the history store is one block ahead of the state, it holds history for a
+block whose state never committed. The resumed run applies that height again
+and must write exactly the same records there: history the crashed run wrote
+and the resumed run does not would stay, and would answer historical queries
+wrongly with no error. So:
+
+- **At startup**, the binary must be the one that wrote that block (version
+  and commit, as logged on the first line). Refused otherwise, naming both
+  binaries: restart with the one named, let it finish that block, and switch
+  binaries only afterwards. The same holds for the genesis marker while no
+  block has committed; there the refusal happens before genesis is written
+  again, and the alternative is to delete all three stores and start from
+  genesis, losing only genesis.
+- **When the block arrives**, its hash must be the one the history store
+  recorded. Refused otherwise, before anything is written for it, naming both
+  hashes. Find out which block is canonical. If the block source is serving
+  the wrong one, point it at a source that serves the recorded hash and
+  restart. If the history is from the wrong block, it cannot be repaired in
+  place: restore all three stores from one backup taken below that height, or
+  sync again.
+
+The hash check is waived for the genesis marker: while it is there no block's
+history has landed, so no block's records can be left behind.
+
+### What refuses, and what to do
+
+| refusal (in the message) | what it means | what to do |
+| --- | --- | --- |
+| the archive is more than one height ahead of the state | the stores are not from the same run | restore all three stores from one backup, or sync again |
+| blocks were applied to the state without being archived (A < S) | the archive has a hole a later replay stops at | restore from one backup, or sync again |
+| the history store has no watermark | it is not this database's history store, or it lost its watermark | check `MANTLEMINT_COLD_DIR`; if it is right, restore from one backup |
+| the write order was inverted (A < C) | one store was replaced or restored from a different point than another | restore all three from one backup |
+| heights … have state and no history (C < S) | a history hole; no crash leaves this, so the history store is older than the state | restore both from one backup, or sync again |
+| the history store is N heights ahead of the state (C > S+1) | different runs, or a rollback's history half was lost | restore both from one backup, or sync again |
+| written by a rollback, at S+1 | cannot tell which block or binary wrote the history at S+1, so the check above is impossible | restore from a backup taken below that height, or sync again |
+| another binary / another hash at S+1 | see the check above | as above |
+
+None of these is repaired by guessing which store is right: guessing hides the
+hole until the end of a multi-week run.
 
 The p2p address book is written on shutdown, so a restart rejoins the network
 through peers it already knows rather than rediscovering from scratch. The node

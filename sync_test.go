@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -25,7 +27,9 @@ import (
 	"github.com/terra-money/mantlemint/db/heleveldb"
 	"github.com/terra-money/mantlemint/db/hld"
 	"github.com/terra-money/mantlemint/db/safe_batch"
+	"github.com/terra-money/mantlemint/indexer"
 	indexerheight "github.com/terra-money/mantlemint/indexer/height"
+	"github.com/terra-money/mantlemint/mantlemint"
 )
 
 // The loop is exercised without a database, an app or a network: everything it
@@ -460,9 +464,43 @@ func TestTheExitCodesAreDistinct(t *testing.T) {
 		exitError:        "error",
 		exitInjectFailed: "inject",
 		exitFeedDied:     "feed",
+		exitStorageFault: "storage",
+		goRuntimeCrash:   "crash",
 	}
 
-	assert.Len(t, codes, 4, "two exit codes collide")
+	assert.Len(t, codes, 6, "two exit codes collide, or one collides with the status Go's runtime crashes with")
+}
+
+// goRuntimeCrash is the status Go's runtime exits with on an unrecovered
+// panic or a fatal runtime error. exitInjectFailed used to be this value, so a
+// panic in the storage code told the operator to swap binaries.
+const goRuntimeCrash = 2
+
+func TestNeitherFailureCodeIsTheStatusGoCrashesWith(t *testing.T) {
+	assert.NotEqual(t, goRuntimeCrash, exitInjectFailed)
+	assert.NotEqual(t, goRuntimeCrash, exitStorageFault)
+}
+
+// The exit code follows the step that failed. Only Inject means the block
+// would not apply; every write to a store, and every error that does not say
+// where it came from, is a storage fault.
+func TestTheExitCodeFollowsTheFailingStep(t *testing.T) {
+	cause := errors.New("cause")
+	for step, want := range map[syncStep]int{
+		stepVerify:   exitStorageFault,
+		stepInject:   exitInjectFailed,
+		stepRollback: exitStorageFault,
+		stepIndex:    exitStorageFault,
+		stepFlush:    exitStorageFault,
+	} {
+		assert.Equal(t, want, syncExitCode(&blockError{step: step, height: 7, err: cause}), step.String())
+	}
+
+	assert.Equal(t, exitOK, syncExitCode(nil))
+	assert.Equal(t, exitFeedDied, syncExitCode(errFeedDied))
+	assert.Equal(t, exitStorageFault, syncExitCode(heleveldb.ErrHistoryRead), "a typed storage error outside a step")
+	assert.Equal(t, exitStorageFault, syncExitCode(cause), "an error that names no step")
+	assert.Equal(t, exitInjectFailed, syncExitCode(fmt.Errorf("wrapped: %w", &blockError{step: stepInject, err: cause})))
 }
 
 var _ = tendermint.GenesisDoc{}
@@ -499,7 +537,7 @@ func TestAnArchiveOneHeightAheadIsTheExpectedCrashWindow(t *testing.T) {
 func TestAnArchiveFurtherAheadThanOneBlockIsRefused(t *testing.T) {
 	err := reconcileArchive(archiveAt(t, 4724030), 4724021)
 
-	assert.Error(t, err)
+	assert.ErrorIs(t, err, errReconcile)
 	// Both numbers have to be in the message: they are what an operator acts on.
 	assert.Contains(t, err.Error(), "4724030")
 	assert.Contains(t, err.Error(), "4724021")
@@ -510,7 +548,7 @@ func TestAnArchiveFurtherAheadThanOneBlockIsRefused(t *testing.T) {
 func TestAnArchiveBehindTheStateIsRefused(t *testing.T) {
 	err := reconcileArchive(archiveAt(t, 4724010), 4724021)
 
-	assert.Error(t, err)
+	assert.ErrorIs(t, err, errReconcile)
 	assert.Contains(t, err.Error(), "4724010")
 	assert.Contains(t, err.Error(), "4724021")
 	assert.Contains(t, err.Error(), "11 block(s)")
@@ -652,4 +690,594 @@ func TestOpenDatabaseRecordsTheTopologyOfANewDatabase(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, created, reopened)
 	assert.True(t, ldb.Tiered())
+}
+
+// --- three-height reconciliation --------------------------------------------
+
+const (
+	testInitialHeight = int64(4_724_001)
+	testState         = int64(5_000_000)
+)
+
+var otherBinary = heleveldb.BinaryIdentity{Version: "v-other", Commit: "0ther"}
+
+func testHash(height int64) []byte {
+	return []byte(fmt.Sprintf("hash-of-block-%d", height))
+}
+
+func blockMark(height int64, binary heleveldb.BinaryIdentity) heleveldb.Watermark {
+	return heleveldb.Watermark{Kind: heleveldb.WatermarkBlock, Height: height, BlockHash: testHash(height), Binary: binary}
+}
+
+func genesisMark(binary heleveldb.BinaryIdentity) heleveldb.Watermark {
+	return heleveldb.Watermark{Kind: heleveldb.WatermarkGenesis, Height: testInitialHeight, Binary: binary}
+}
+
+func rolledBackMark(height int64) heleveldb.Watermark {
+	return heleveldb.Watermark{Kind: heleveldb.WatermarkRolledBack, Height: height}
+}
+
+func heightsOf(archive *int64, w *heleveldb.Watermark, state int64) storeHeights {
+	h := storeHeights{state: state}
+	if archive != nil {
+		h.archive, h.archived = *archive, true
+	}
+	if w != nil {
+		h.watermark, h.found = *w, true
+	}
+	return h
+}
+
+func at(h int64) *int64 { return &h }
+
+func mark(w heleveldb.Watermark) *heleveldb.Watermark { return &w }
+
+// Every row of the table, and a few ways of landing in each refusal. Every
+// refusal names all three heights.
+func TestReconciliationFollowsTheTable(t *testing.T) {
+	S := testState
+	me := thisBinary()
+	genesisState := testInitialHeight - 1
+
+	for _, row := range []struct {
+		name    string
+		heights storeHeights
+		expect  *expectedBlock // nil: resume with nothing to check
+		refuse  string         // non-empty: refused, with this in the message
+	}{
+		{name: "empty archive, cold at the state", heights: heightsOf(nil, mark(blockMark(S, me)), S)},
+		{name: "empty archive, cold after a rollback at the state", heights: heightsOf(nil, mark(rolledBackMark(S)), S)},
+		{name: "empty archive, genesis marker, no block committed", heights: heightsOf(nil, mark(genesisMark(me)), genesisState)},
+		{name: "empty archive, cold one block ahead", heights: heightsOf(nil, mark(blockMark(S+1, me)), S), expect: &expectedBlock{height: S + 1, hash: testHash(S + 1)}},
+		{name: "empty archive, cold behind", heights: heightsOf(nil, mark(blockMark(S-1, me)), S), refuse: "have state and no history"},
+		{name: "empty archive, cold two ahead", heights: heightsOf(nil, mark(blockMark(S+2, me)), S), refuse: "2 heights ahead of the state"},
+
+		{name: "all three level", heights: heightsOf(at(S), mark(blockMark(S, me)), S)},
+		{name: "all three level after a rollback", heights: heightsOf(at(S), mark(rolledBackMark(S)), S)},
+		{name: "archive one ahead", heights: heightsOf(at(S+1), mark(blockMark(S, me)), S)},
+		{name: "archive one ahead after an era boundary's rollback", heights: heightsOf(at(S+1), mark(rolledBackMark(S)), S)},
+
+		{name: "archive and cold one ahead, same binary", heights: heightsOf(at(S+1), mark(blockMark(S+1, me)), S), expect: &expectedBlock{height: S + 1, hash: testHash(S + 1)}},
+		{name: "archive and cold one ahead, another binary", heights: heightsOf(at(S+1), mark(blockMark(S+1, otherBinary)), S), refuse: "Restart with version \"v-other\" commit \"0ther\""},
+		{name: "archive and cold one ahead, rolled-back watermark", heights: heightsOf(at(S+1), mark(rolledBackMark(S+1)), S), refuse: "written by a rollback"},
+		{name: "first block interrupted, genesis marker", heights: heightsOf(at(testInitialHeight), mark(genesisMark(me)), genesisState)},
+		{name: "genesis marker from another binary", heights: heightsOf(nil, mark(genesisMark(otherBinary)), genesisState), refuse: "genesis state written by version \"v-other\""},
+		{name: "genesis marker at another initial height", heights: heightsOf(nil, mark(heleveldb.Watermark{Kind: heleveldb.WatermarkGenesis, Height: S + 1, Binary: me}), S), refuse: "initial height is 4724001"},
+
+		{name: "cold behind the state", heights: heightsOf(at(S), mark(blockMark(S-1, me)), S), refuse: "heights 5000000 to 5000000 have state and no history"},
+		{name: "cold far behind the state", heights: heightsOf(at(S+1), mark(blockMark(S-10, me)), S), refuse: "heights 4999991 to 5000000"},
+		{name: "cold ahead of the archive", heights: heightsOf(at(S), mark(blockMark(S+1, me)), S), refuse: "write order was inverted"},
+		{name: "cold two ahead of the archive", heights: heightsOf(at(S+1), mark(blockMark(S+2, me)), S), refuse: "write order was inverted"},
+		{name: "archive two ahead", heights: heightsOf(at(S+2), mark(blockMark(S, me)), S), refuse: "2 heights ahead of the state"},
+		{name: "archive behind", heights: heightsOf(at(S-3), mark(blockMark(S, me)), S), refuse: "3 block(s) were applied to the state without being archived"},
+		{name: "no watermark", heights: heightsOf(at(S), nil, S), refuse: "MANTLEMINT_COLD_DIR"},
+		{name: "no watermark, empty archive", heights: heightsOf(nil, nil, S), refuse: "has lost its watermark"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			expect, err := reconcileHeights(row.heights, testInitialHeight, me)
+
+			if row.refuse != "" {
+				require.Error(t, err)
+				assert.ErrorIs(t, err, errReconcile)
+				assert.Nil(t, expect)
+				assert.Contains(t, err.Error(), row.refuse)
+				assert.Contains(t, err.Error(), row.heights.String(), "the refusal does not name all three heights")
+				return
+			}
+
+			require.NoError(t, err)
+			if row.expect == nil {
+				assert.Nil(t, expect)
+				return
+			}
+			require.NotNil(t, expect)
+			assert.Equal(t, row.expect.height, expect.height)
+			assert.Equal(t, row.expect.hash, expect.hash)
+		})
+	}
+}
+
+// The heights the refusals quote are the three an operator acts on, with the
+// kind of watermark, and an empty archive or a missing watermark said in words.
+func TestTheHeightsAreNamedInWords(t *testing.T) {
+	assert.Equal(t, "block archive at height 11, cold store at height 11 (block watermark), state at height 10",
+		heightsOf(at(11), mark(blockMark(11, thisBinary())), 10).String())
+	assert.Equal(t, "block archive empty, cold store has no watermark, state at height 10",
+		heightsOf(nil, nil, 10).String())
+}
+
+// A database in one store is reconciled exactly as before, by the archive and
+// the state alone, whatever else is passed.
+func TestOneStoreIsReconciledByTheArchiveAndTheStateAlone(t *testing.T) {
+	single := fakeWatermarks{tiered: false, found: true, w: blockMark(10, otherBinary)}
+
+	expect, err := reconcileStorage(archiveAt(t, 4724022), 4724021, single, testInitialHeight, thisBinary())
+	assert.NoError(t, err)
+	assert.Nil(t, expect)
+
+	_, err = reconcileStorage(archiveAt(t, 4724030), 4724021, single, testInitialHeight, thisBinary())
+	assert.ErrorIs(t, err, errReconcile)
+	assert.Contains(t, err.Error(), "9 blocks")
+
+	_, err = reconcileStorage(tmdb.NewMemDB(), 4724021, nil, testInitialHeight, thisBinary())
+	assert.NoError(t, err)
+}
+
+func TestAWatermarkThatCannotBeReadIsARefusal(t *testing.T) {
+	broken := fakeWatermarks{tiered: true, err: heleveldb.ErrUnknownWatermark}
+
+	_, err := reconcileStorage(archiveAt(t, 11), 10, broken, testInitialHeight, thisBinary())
+
+	assert.ErrorIs(t, err, errReconcile)
+	assert.Contains(t, err.Error(), heleveldb.ErrUnknownWatermark.Error())
+	assert.Contains(t, err.Error(), "block archive at height 11")
+	assert.Contains(t, err.Error(), "state at height 10")
+}
+
+type fakeWatermarks struct {
+	tiered bool
+	w      heleveldb.Watermark
+	found  bool
+	err    error
+}
+
+func (f fakeWatermarks) Tiered() bool { return f.tiered }
+func (f fakeWatermarks) Watermark() (heleveldb.Watermark, bool, error) {
+	return f.w, f.found, f.err
+}
+
+// --- the block loop over real stores ----------------------------------------
+
+// stubMantlemint executes a block by writing a few keys through the safe
+// batch, the way mantlemint's Inject fills the batch the loop flushes.
+type stubMantlemint struct {
+	mantlemint.Mantlemint
+	batched tmdb.DB
+	injects int
+
+	// inject replaces the default execution when set.
+	inject func(block *tendermint.Block) error
+}
+
+func (m *stubMantlemint) Inject(block *tendermint.Block) error {
+	m.injects++
+	if m.inject != nil {
+		return m.inject(block)
+	}
+	return m.write(block.Height)
+}
+
+func (m *stubMantlemint) write(height int64) error {
+	if err := m.batched.Set([]byte("counter"), []byte(fmt.Sprint(height))); err != nil {
+		return err
+	}
+	return m.batched.Set([]byte(fmt.Sprintf("key-%d", height)), []byte("v"))
+}
+
+func (m *stubMantlemint) GetCurrentEventCollector() *mantlemint.EventCollector { return nil }
+
+// loopHarness is the storage stack run() builds -- the database opened by
+// openDatabase, the height-limited layer, the safe batch -- with an indexer
+// holding the height marker and a stub in place of mantlemint.
+type loopHarness struct {
+	t       *testing.T
+	home    string
+	cold    string
+	driver  *heleveldb.Driver
+	hldb    *hld.HeightLimitedDB
+	batched safe_batch.SafeBatchDBCloser
+	indexer *indexer.Indexer
+	mm      *stubMantlemint
+	loop    syncLoop
+	st      *loopState
+}
+
+func newLoopHarness(t *testing.T, tiered bool) *loopHarness {
+	t.Helper()
+
+	h := &loopHarness{t: t, home: t.TempDir()}
+	if tiered {
+		h.cold = t.TempDir()
+	}
+	driver, err := openDatabase(config.Config{Home: h.home, MantlemintDB: "mantlemint", ColdDir: h.cold})
+	require.NoError(t, err)
+	require.Equal(t, tiered, driver.Tiered())
+	t.Cleanup(func() { _ = driver.Close() })
+	h.driver = driver
+
+	h.hldb = hld.ApplyHeightLimitedDB(driver, &hld.HeightLimitedDBConfig{})
+	h.batched = safe_batch.NewSafeBatchDB(h.hldb).(safe_batch.SafeBatchDBCloser)
+
+	h.indexer, err = indexer.NewIndexer("indexer", t.TempDir())
+	require.NoError(t, err)
+	h.indexer.RegisterIndexerService("height", indexerheight.IndexHeight)
+
+	h.mm = &stubMantlemint{batched: h.batched}
+	h.loop = syncLoop{
+		hldb:          h.hldb,
+		batchedOrigin: h.batched,
+		flushes:       driver,
+		mm:            h.mm,
+		indexer:       h.indexer,
+		chainData:     &flushedChainData{hldb: h.hldb},
+	}
+	h.st = &loopState{}
+
+	return h
+}
+
+// genesis is the startup genesis flush, as run() brackets it.
+func (h *loopHarness) genesis() {
+	h.t.Helper()
+	h.hldb.SetWriteHeight(testInitialHeight)
+	h.driver.SetFlushIdentity(testInitialHeight, nil, true)
+	h.batched.Open()
+	require.NoError(h.t, h.batched.Set([]byte("counter"), []byte("genesis")))
+	require.NoError(h.t, h.batched.Set([]byte("params"), []byte("genesis")))
+	rollback, err := h.batched.Flush()
+	require.NoError(h.t, err)
+	if rollback != nil {
+		require.NoError(h.t, rollback.Close())
+	}
+	h.hldb.ClearWriteHeight()
+}
+
+func blockAt(height int64, hash []byte) *blockFeeder.BlockResult {
+	return &blockFeeder.BlockResult{
+		Block:   &tendermint.Block{Header: tendermint.Header{ChainID: "columbus-5", Height: height}},
+		BlockID: &tendermint.BlockID{Hash: hash},
+	}
+}
+
+func (h *loopHarness) apply(height int64) error {
+	return applyBlock(h.loop, blockAt(height, testHash(height)), h.st)
+}
+
+func (h *loopHarness) applyAll(from, to int64) {
+	h.t.Helper()
+	for height := from; height <= to; height++ {
+		require.NoError(h.t, h.apply(height), "block %d", height)
+	}
+}
+
+func (h *loopHarness) watermark() heleveldb.Watermark {
+	h.t.Helper()
+	w, found, err := h.driver.Watermark()
+	require.NoError(h.t, err)
+	require.True(h.t, found, "no watermark")
+	return w
+}
+
+func (h *loopHarness) archive() int64 {
+	h.t.Helper()
+	height, indexed, err := indexerheight.LoadLastKnownHeight(h.indexer.DB())
+	require.NoError(h.t, err)
+	require.True(h.t, indexed, "nothing archived")
+	return height
+}
+
+func (h *loopHarness) counter() string {
+	h.t.Helper()
+	v, err := h.driver.Get(0, []byte("counter"))
+	require.NoError(h.t, err)
+	return string(v)
+}
+
+// closeStoresDuringInject makes the next Inject fill the batch and then lose
+// both stores, the way a store that fails mid-block does, so the write that
+// follows fails for real.
+func (h *loopHarness) closeStoresDuringInject(fail error) {
+	h.mm.inject = func(block *tendermint.Block) error {
+		if err := h.mm.write(block.Height); err != nil {
+			return err
+		}
+		require.NoError(h.t, h.driver.Close())
+		return fail
+	}
+}
+
+// Row five's second half. Startup found the cold store one block ahead with
+// history for a block whose state never committed; the block the feed then
+// delivers at that height is a different one. It is refused before anything
+// is written for it, and the loop exits as a storage fault.
+func TestADifferentBlockAtTheHeightTheColdStoreHoldsIsRefusedBeforeAnythingIsWritten(t *testing.T) {
+	h := newLoopHarness(t, true)
+	h.genesis()
+	h.applyAll(testInitialHeight, testInitialHeight+2)
+	next := testInitialHeight + 3
+
+	expect, err := reconcileHeights(
+		heightsOf(at(next), mark(blockMark(next, thisBinary())), next-1), testInitialHeight, thisBinary())
+	require.NoError(t, err)
+	require.NotNil(t, expect)
+
+	injectsBefore, watermarkBefore := h.mm.injects, h.watermark()
+	forged := []byte("a different block at the same height")
+
+	feed := make(chan *blockFeeder.BlockResult, 1)
+	feed <- blockAt(next, forged)
+	h.loop.feed = feed
+	h.loop.expect = expect
+	syncErr := awaitLoop(t, runLoopAsync(context.Background(), h.loop))
+
+	require.Error(t, syncErr)
+	assert.Equal(t, exitStorageFault, syncExitCode(syncErr))
+	assert.ErrorIs(t, syncErr, errReconcile)
+	for _, want := range []string{
+		fmt.Sprintf("block %d has hash %X", next, forged),
+		fmt.Sprintf("with hash %X", testHash(next)),
+		fmt.Sprintf("Nothing was written for block %d", next),
+		expect.heights.String(),
+	} {
+		assert.Contains(t, syncErr.Error(), want)
+	}
+
+	assert.Equal(t, injectsBefore, h.mm.injects, "the refused block was executed")
+	assert.Equal(t, watermarkBefore, h.watermark(), "the refused block moved the cold store")
+	assert.Equal(t, next-1, h.archive(), "the refused block was archived")
+	assert.Equal(t, fmt.Sprint(next-1), h.counter(), "the refused block moved the state")
+}
+
+// The block the cold store holds applies, and clears the check: later blocks
+// are not compared with it.
+func TestTheBlockTheColdStoreHoldsAppliesAndClearsTheCheck(t *testing.T) {
+	h := newLoopHarness(t, true)
+	h.genesis()
+	h.applyAll(testInitialHeight, testInitialHeight+2)
+	next := testInitialHeight + 3
+
+	h.st.expect = &expectedBlock{height: next, hash: testHash(next)}
+	require.NoError(t, h.apply(next))
+	assert.Nil(t, h.st.expect)
+	assert.Equal(t, blockMark(next, thisBinary()), h.watermark())
+
+	require.NoError(t, h.apply(next+1))
+}
+
+func TestABlockAtAnotherHeightThanTheOneTheColdStoreHoldsIsRefused(t *testing.T) {
+	h := newLoopHarness(t, true)
+	h.genesis()
+	h.applyAll(testInitialHeight, testInitialHeight+2)
+
+	h.st.expect = &expectedBlock{height: testInitialHeight + 3, hash: testHash(testInitialHeight + 3)}
+	err := h.apply(testInitialHeight + 4)
+
+	require.Error(t, err)
+	assert.Equal(t, exitStorageFault, syncExitCode(err))
+	assert.Contains(t, err.Error(), "the block source delivered 4724005")
+	assert.Equal(t, 3, h.mm.injects, "the refused block was executed")
+}
+
+// A database where no block has committed restarts: mm.Init writes genesis
+// again, the genesis marker stays, and reconciliation takes the first row with
+// the block check waived.
+func TestADatabaseWhereNoBlockCommittedResumesWithItsGenesisMarkerIntact(t *testing.T) {
+	h := newLoopHarness(t, true)
+	h.genesis()
+	marker := genesisMark(thisBinary())
+	require.Equal(t, marker, h.watermark())
+	require.NoError(t, h.driver.Close())
+
+	// The restart, as run() makes it.
+	reopened, err := openDatabase(config.Config{Home: h.home, MantlemintDB: "mantlemint", ColdDir: h.cold})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = reopened.Close() })
+	h.driver = reopened
+	h.hldb = hld.ApplyHeightLimitedDB(reopened, &hld.HeightLimitedDBConfig{})
+	h.batched = safe_batch.NewSafeBatchDB(h.hldb).(safe_batch.SafeBatchDBCloser)
+
+	stateHeight := testInitialHeight - 1
+	require.NoError(t, refuseGenesisFromAnotherBinary(h.indexer.DB(), stateHeight, reopened, thisBinary()))
+	h.genesis()
+	assert.Equal(t, marker, h.watermark(), "re-running genesis replaced the marker")
+
+	expect, err := reconcileStorage(h.indexer.DB(), stateHeight, reopened, testInitialHeight, thisBinary())
+	require.NoError(t, err)
+	assert.Nil(t, expect, "the block check is waived for the genesis marker")
+}
+
+// Genesis written by another binary is refused before the genesis flush
+// rewrites it, because by then both genesis sets would be mixed into the state.
+func TestGenesisWrittenByAnotherBinaryIsRefusedBeforeTheGenesisFlush(t *testing.T) {
+	h := newLoopHarness(t, true)
+	h.genesis()
+
+	err := refuseGenesisFromAnotherBinary(h.indexer.DB(), testInitialHeight-1, h.driver, otherBinary)
+
+	require.Error(t, err)
+	assert.ErrorIs(t, err, errReconcile)
+	assert.Contains(t, err.Error(), "block archive empty, cold store at height 4724001 (genesis watermark), state at height 4724000")
+	assert.Contains(t, err.Error(), describeBinary(thisBinary()))
+	assert.Contains(t, err.Error(), describeBinary(otherBinary))
+
+	// Once a block has committed the check has nothing to say: the genesis
+	// flush writes nothing on such a database.
+	h.applyAll(testInitialHeight, testInitialHeight)
+	assert.NoError(t, refuseGenesisFromAnotherBinary(h.indexer.DB(), testInitialHeight, h.driver, otherBinary))
+}
+
+// Both stores fail under the flush. The cold half commits first, so it is the
+// one that fails, and the error names the cold store's path.
+func TestAColdWriteFailureDuringFlushIsAStorageFaultNamingTheColdPath(t *testing.T) {
+	h := newLoopHarness(t, true)
+	h.genesis()
+	h.applyAll(testInitialHeight, testInitialHeight+1)
+
+	h.closeStoresDuringInject(nil)
+	err := h.apply(testInitialHeight + 2)
+
+	require.Error(t, err)
+	assert.Equal(t, exitStorageFault, syncExitCode(err))
+	var failed *blockError
+	require.ErrorAs(t, err, &failed)
+	assert.Equal(t, stepFlush, failed.step)
+	assert.Contains(t, err.Error(), "block 4724003 could not be flushed")
+	assert.Contains(t, err.Error(), filepath.Join(h.cold, "mantlemint.db"))
+	assert.Contains(t, err.Error(), "the cold half failed, so the warm half was not written")
+}
+
+// In one store the state is the only store, so this is the warm write
+// failing: a storage fault, not a block that would not apply.
+func TestAWarmWriteFailureDuringFlushIsAStorageFault(t *testing.T) {
+	h := newLoopHarness(t, false)
+	h.genesis()
+	h.applyAll(testInitialHeight, testInitialHeight+1)
+
+	h.closeStoresDuringInject(nil)
+	err := h.apply(testInitialHeight + 2)
+
+	require.Error(t, err)
+	assert.Equal(t, exitStorageFault, syncExitCode(err))
+	var failed *blockError
+	require.ErrorAs(t, err, &failed)
+	assert.Equal(t, stepFlush, failed.step)
+}
+
+// The warm half failing after the cold half landed takes the same exit: the
+// code follows the step, and the flush step is a storage fault whichever half
+// failed.
+func TestAWarmHalfFailureInATieredFlushIsAStorageFault(t *testing.T) {
+	h := newLoopHarness(t, true)
+	h.genesis()
+	h.loop.batchedOrigin = failingFlush{
+		SafeBatchDBCloser: h.batched,
+		err:               errors.New("block at height 4724001 (cold store /x): the cold half was written but the warm half failed: disk full"),
+	}
+
+	err := h.apply(testInitialHeight)
+
+	assert.Equal(t, exitStorageFault, syncExitCode(err))
+	assert.Contains(t, err.Error(), "the warm half failed")
+}
+
+type failingFlush struct {
+	safe_batch.SafeBatchDBCloser
+	err error
+}
+
+func (f failingFlush) Flush() (tmdb.Batch, error) { return nil, f.err }
+
+// A failed rollback used to be logged and the process then exited as a block
+// that would not apply, with the advice to swap binaries. It is a storage
+// fault, naming the block that failed and the heights the rollback was moving
+// between.
+func TestAFailedRollbackIsAStorageFaultNamingBothHeights(t *testing.T) {
+	h := newLoopHarness(t, true)
+	h.genesis()
+	h.applyAll(testInitialHeight, testInitialHeight+1)
+
+	h.closeStoresDuringInject(errors.New("the block would not execute"))
+	err := h.apply(testInitialHeight + 2)
+
+	require.Error(t, err)
+	assert.Equal(t, exitStorageFault, syncExitCode(err))
+	var failed *blockError
+	require.ErrorAs(t, err, &failed)
+	assert.Equal(t, stepRollback, failed.step)
+	for _, want := range []string{
+		"block 4724003 would not apply (the block would not execute)",
+		"rolling block 4724002 back, to return the state to height 4724001, failed",
+		"the warm half failed, so the cold half was not written",
+		"Do not switch binaries",
+	} {
+		assert.Contains(t, err.Error(), want)
+	}
+	assert.Nil(t, h.st.rollback, "the spent rollback is still held")
+}
+
+// On this branch an era boundary is a block Inject rejects, followed by the
+// rollback of the block before it. With two stores that rollback leaves a
+// state reconciliation accepts, and the process exits as a block that would
+// not apply, which is the signal to swap binaries.
+func TestARejectedBlockWhoseRollbackSucceedsIsAnInjectFailureThatResumes(t *testing.T) {
+	h := newLoopHarness(t, true)
+	h.genesis()
+	h.applyAll(testInitialHeight, testInitialHeight+2)
+
+	h.mm.inject = func(*tendermint.Block) error { return errors.New("unknown upgrade") }
+	err := h.apply(testInitialHeight + 3)
+
+	require.Error(t, err)
+	assert.Equal(t, exitInjectFailed, syncExitCode(err))
+	assert.Contains(t, err.Error(), "block 4724004 would not apply")
+	assert.Contains(t, err.Error(), "block 4724003 was rolled back, so the state is at height 4724002")
+
+	stateHeight := testInitialHeight + 1
+	assert.Equal(t, fmt.Sprint(stateHeight), h.counter())
+	assert.Equal(t, rolledBackMark(stateHeight), h.watermark())
+	assert.Equal(t, stateHeight+1, h.archive())
+
+	// The next binary starts here: the archive one ahead, the cold store and
+	// the state level, and the rolled-back block applied again.
+	expect, err := reconcileStorage(h.indexer.DB(), stateHeight, h.driver, testInitialHeight, otherBinary)
+	require.NoError(t, err)
+	assert.Nil(t, expect)
+}
+
+func TestAFailedArchiveWriteIsAStorageFault(t *testing.T) {
+	h := newLoopHarness(t, true)
+	h.genesis()
+	h.indexer.RegisterIndexerService("broken", func(tmdb.Batch, *tendermint.Block, *tendermint.BlockID, *mantlemint.EventCollector) error {
+		return errors.New("archive disk full")
+	})
+
+	err := h.apply(testInitialHeight)
+
+	require.Error(t, err)
+	assert.Equal(t, exitStorageFault, syncExitCode(err))
+	assert.Contains(t, err.Error(), "block 4724001 could not be written to the block archive: archive disk full")
+}
+
+// A panic in the storage code is not caught, and Go's runtime exits with
+// status 2 -- the value exitInjectFailed used to have. The test runs itself
+// again in a child process that panics inside Flush, and checks the status the
+// child exits with is neither failure code.
+func TestAPanicDuringFlushDoesNotExitAsAnInjectFailure(t *testing.T) {
+	if os.Getenv("MANTLEMINT_TEST_PANIC_IN_FLUSH") == "1" {
+		h := newLoopHarness(t, true)
+		h.genesis()
+		h.loop.batchedOrigin = panickingFlush{h.batched}
+		_ = h.apply(testInitialHeight)
+		t.Fatal("the flush did not panic")
+		return
+	}
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestAPanicDuringFlushDoesNotExitAsAnInjectFailure$", "-test.count=1")
+	cmd.Env = append(os.Environ(), "MANTLEMINT_TEST_PANIC_IN_FLUSH=1")
+	out, err := cmd.CombinedOutput()
+
+	var exitErr *exec.ExitError
+	require.ErrorAs(t, err, &exitErr, "the child did not fail: %s", out)
+	assert.Contains(t, string(out), "panic: the store went away in the middle of a flush")
+	assert.Equal(t, goRuntimeCrash, exitErr.ExitCode())
+	assert.NotEqual(t, exitInjectFailed, exitErr.ExitCode())
+	assert.NotEqual(t, exitStorageFault, exitErr.ExitCode())
+}
+
+type panickingFlush struct {
+	safe_batch.SafeBatchDBCloser
+}
+
+func (panickingFlush) Flush() (tmdb.Batch, error) {
+	panic("the store went away in the middle of a flush")
 }
