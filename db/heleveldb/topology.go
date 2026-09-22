@@ -1,0 +1,983 @@
+package heleveldb
+
+import (
+	"bytes"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
+	"sort"
+	"strings"
+
+	tmdb "github.com/tendermint/tm-db"
+)
+
+// Tier topology says which stores a database is made of, and ties them
+// together, so that a node can tell from the database itself -- not from how it
+// happens to be configured today -- whether it is looking at the stores it
+// wrote.
+//
+// The top-level prefixes of both stores are reserved as follows:
+//
+//	[0]  current value            (height-limited layer, warm)
+//	[1]  iterator index           (height-limited layer, warm)
+//	[2]  history                  (height-limited layer, cold when tiered)
+//	[3]  import metadata          (modern tree only)
+//	[4]  upgrade halt record      (modern tree only)
+//	[5]  tier topology            (this file, and the cold watermark)
+//
+// Topology stays out of [0], [1] and [2], so it never shows up in reads or
+// iteration of application state: tip iterators scan [0], historical iterators
+// scan [1] and resolve each key through [2]. [3] and [4] are unused on this
+// tree but reserved, because the modern tree writes them and a database is a
+// cross-era contract. Under [5], every record has a key of its own, and none
+// is a prefix of another:
+//
+//	warm  [5]"topology"               layout, run identity, encoding version,
+//	                                  and the dictionary registry
+//	cold  [5]"identity"               run identity and encoding version
+//	cold  [5]"dictionary/"<id BE32>   one dictionary, in full
+//	cold  [5]"watermark"              the cold watermark (watermark.go)
+//
+// The cold copy is complete on its own: it holds the identity, the encoding
+// version and every dictionary, so the cold store can be decoded without the
+// warm one. The warm store can be rebuilt from history; a dictionary lost with
+// the cold device could not. The warm copy exists so that a node whose cold
+// device is unreachable can still read its own topology and say why it will
+// not start.
+//
+// Every record is written straight through the store's session with SetSync,
+// never through the batched, height-limited layer. A record written in a
+// block's batch would be discarded with that batch when the block is rejected,
+// and a topology record that is only in the page cache is no record at all.
+// Wherever a record exists in both stores, cold is written first and warm
+// second, so that warm stays the commit point: a crash in between leaves cold
+// holding something warm does not yet refer to, never the other way round.
+var (
+	cTopologyPrefix = []byte{5}
+
+	warmTopologyKey      = append(append([]byte{}, cTopologyPrefix...), []byte("topology")...)
+	coldIdentityKey      = append(append([]byte{}, cTopologyPrefix...), []byte("identity")...)
+	coldDictionaryPrefix = append(append([]byte{}, cTopologyPrefix...), []byte("dictionary/")...)
+)
+
+// coldDirVariable is the setting DriverConfig.Cold.Dir comes from. The driver
+// names it in its refusals because they are read by an operator who has to
+// know what to change.
+const coldDirVariable = "MANTLEMINT_COLD_DIR"
+
+// ErrTopology means the stores the driver was asked to open do not form the
+// database their topology records describe, or the records cannot be read.
+// The driver refuses to open rather than create, split or adopt a store. Test
+// for it with errors.Is(err, ErrTopology).
+var ErrTopology = errors.New("refusing to open the database")
+
+func topologyRefusal(format string, args ...interface{}) error {
+	return fmt.Errorf("%w: "+format, append([]interface{}{ErrTopology}, args...)...)
+}
+
+// topologyFormatV1 is the first byte of every topology record this binary
+// writes. A record with any other first byte was written by a binary this one
+// does not understand, and is refused rather than read as a zero value.
+const topologyFormatV1 = 1
+
+// Layout says where a database keeps its history.
+type Layout byte
+
+const (
+	// LayoutSingle keeps history in the same store as the state.
+	LayoutSingle Layout = 1
+	// LayoutTiered keeps history in a cold store of its own.
+	LayoutTiered Layout = 2
+)
+
+func (l Layout) String() string {
+	switch l {
+	case LayoutSingle:
+		return "single"
+	case LayoutTiered:
+		return "tiered"
+	default:
+		return fmt.Sprintf("unknown layout %d", byte(l))
+	}
+}
+
+// RunIdentity is generated once, when a database is created, and recorded in
+// every store the database is made of. Two stores with different identities
+// were not created together.
+type RunIdentity [16]byte
+
+func (r RunIdentity) String() string {
+	return hex.EncodeToString(r[:])
+}
+
+func newRunIdentity() (RunIdentity, error) {
+	var r RunIdentity
+	if _, err := rand.Read(r[:]); err != nil {
+		return RunIdentity{}, fmt.Errorf("cannot generate a run identity: %w", err)
+	}
+	return r, nil
+}
+
+// EncodingVersion says how the cold store's history values are stored.
+type EncodingVersion byte
+
+const (
+	// EncodingRaw stores history values as the height-limited layer writes
+	// them, with no envelope. It is the only version this binary knows.
+	EncodingRaw EncodingVersion = 0
+)
+
+// encodingForNewStores is the version a new database records.
+const encodingForNewStores = EncodingRaw
+
+func (v EncodingVersion) known() bool {
+	return v == EncodingRaw
+}
+
+func (v EncodingVersion) String() string {
+	switch v {
+	case EncodingRaw:
+		return "0 (raw values)"
+	default:
+		return fmt.Sprintf("%d", byte(v))
+	}
+}
+
+// Topology is what the warm store records about the database.
+type Topology struct {
+	Layout   Layout
+	Identity RunIdentity
+	Encoding EncodingVersion
+
+	// Dictionaries is the registry of the cold encoding's dictionaries, in
+	// ascending ID order. The dictionaries themselves are in the cold store.
+	Dictionaries []DictionaryEntry
+}
+
+// DictionaryEntry registers one dictionary by ID and the SHA-256 of its bytes.
+type DictionaryEntry struct {
+	ID     uint32
+	Digest [sha256.Size]byte
+}
+
+// Dictionary is one dictionary of the cold encoding.
+type Dictionary struct {
+	ID    uint32
+	Bytes []byte
+}
+
+func (t Topology) clone() Topology {
+	c := t
+	c.Dictionaries = append([]DictionaryEntry(nil), t.Dictionaries...)
+	return c
+}
+
+// The warm topology record:
+//
+//	byte 0       format version, 1
+//	byte 1       layout (Layout)
+//	bytes 2-17   run identity
+//	byte 18      encoding version
+//	then         a uvarint count, and that many dictionary entries, each a
+//	             big-endian uint32 ID and a 32-byte SHA-256, in ascending ID
+//	             order
+const warmTopologyFixedLen = 19
+
+func encodeWarmTopology(t Topology) ([]byte, error) {
+	if err := t.validateShape(); err != nil {
+		return nil, err
+	}
+	buf := make([]byte, 0, warmTopologyFixedLen+binary.MaxVarintLen64+len(t.Dictionaries)*(4+sha256.Size))
+	buf = append(buf, topologyFormatV1, byte(t.Layout))
+	buf = append(buf, t.Identity[:]...)
+	buf = append(buf, byte(t.Encoding))
+	buf = binary.AppendUvarint(buf, uint64(len(t.Dictionaries)))
+	for _, e := range t.Dictionaries {
+		buf = binary.BigEndian.AppendUint32(buf, e.ID)
+		buf = append(buf, e.Digest[:]...)
+	}
+	return buf, nil
+}
+
+// decodeWarmTopology reads the warm record. It does not judge the encoding
+// version: a record naming a version this binary does not know is still read,
+// so the refusal can name it, and name the cold store's version beside it.
+func decodeWarmTopology(raw []byte) (Topology, error) {
+	if len(raw) == 0 {
+		return Topology{}, errors.New("empty record")
+	}
+	if raw[0] != topologyFormatV1 {
+		return Topology{}, fmt.Errorf("format version %d, and this binary reads only version %d", raw[0], topologyFormatV1)
+	}
+	if len(raw) < warmTopologyFixedLen {
+		return Topology{}, fmt.Errorf("%d bytes is too short", len(raw))
+	}
+	t := Topology{Layout: Layout(raw[1]), Encoding: EncodingVersion(raw[18])}
+	copy(t.Identity[:], raw[2:18])
+	rest := raw[warmTopologyFixedLen:]
+	n, size := binary.Uvarint(rest)
+	if size <= 0 {
+		return Topology{}, errors.New("the dictionary count is truncated")
+	}
+	rest = rest[size:]
+	const entryLen = 4 + sha256.Size
+	if n > uint64(len(rest)/entryLen) || uint64(len(rest)) != n*entryLen {
+		return Topology{}, fmt.Errorf("%d dictionary entries do not fit in %d bytes", n, len(rest))
+	}
+	for i := uint64(0); i < n; i++ {
+		var e DictionaryEntry
+		e.ID = binary.BigEndian.Uint32(rest[:4])
+		copy(e.Digest[:], rest[4:entryLen])
+		t.Dictionaries = append(t.Dictionaries, e)
+		rest = rest[entryLen:]
+	}
+	if err := t.validateShape(); err != nil {
+		return Topology{}, err
+	}
+	return t, nil
+}
+
+// validateShape holds encode and decode to the same rules, so nothing is
+// written that could not be read back.
+func (t Topology) validateShape() error {
+	switch t.Layout {
+	case LayoutSingle:
+		if len(t.Dictionaries) > 0 {
+			return errors.New("a single-store layout registers cold dictionaries, but it has no cold store")
+		}
+	case LayoutTiered:
+	default:
+		return fmt.Errorf("layout %d, which this binary does not know", byte(t.Layout))
+	}
+	for i, e := range t.Dictionaries {
+		if e.ID == 0 {
+			return errors.New("a dictionary is registered under ID 0, which means no dictionary")
+		}
+		if i > 0 && e.ID <= t.Dictionaries[i-1].ID {
+			return fmt.Errorf("dictionary IDs are not in ascending order at ID %d", e.ID)
+		}
+	}
+	return nil
+}
+
+// The cold identity record:
+//
+//	byte 0       format version, 1
+//	bytes 1-16   run identity
+//	byte 17      encoding version
+const coldIdentityLen = 18
+
+type coldIdentity struct {
+	Identity RunIdentity
+	Encoding EncodingVersion
+}
+
+func encodeColdIdentity(c coldIdentity) []byte {
+	buf := make([]byte, 0, coldIdentityLen)
+	buf = append(buf, topologyFormatV1)
+	buf = append(buf, c.Identity[:]...)
+	return append(buf, byte(c.Encoding))
+}
+
+func decodeColdIdentity(raw []byte) (coldIdentity, error) {
+	if len(raw) == 0 {
+		return coldIdentity{}, errors.New("empty record")
+	}
+	if raw[0] != topologyFormatV1 {
+		return coldIdentity{}, fmt.Errorf("format version %d, and this binary reads only version %d", raw[0], topologyFormatV1)
+	}
+	if len(raw) != coldIdentityLen {
+		return coldIdentity{}, fmt.Errorf("%d bytes, not %d", len(raw), coldIdentityLen)
+	}
+	var c coldIdentity
+	copy(c.Identity[:], raw[1:17])
+	c.Encoding = EncodingVersion(raw[17])
+	return c, nil
+}
+
+// A cold dictionary record is the format version, 1, followed by the
+// dictionary's bytes, which are never empty.
+func coldDictionaryKey(id uint32) []byte {
+	return binary.BigEndian.AppendUint32(append([]byte{}, coldDictionaryPrefix...), id)
+}
+
+func encodeColdDictionary(dict []byte) []byte {
+	return append([]byte{topologyFormatV1}, dict...)
+}
+
+func decodeColdDictionary(raw []byte) ([]byte, error) {
+	if len(raw) == 0 {
+		return nil, errors.New("empty record")
+	}
+	if raw[0] != topologyFormatV1 {
+		return nil, fmt.Errorf("format version %d, and this binary reads only version %d", raw[0], topologyFormatV1)
+	}
+	if len(raw) == 1 {
+		return nil, errors.New("the dictionary is empty")
+	}
+	return append([]byte(nil), raw[1:]...), nil
+}
+
+// isColdDictionaryKey reports whether key is a dictionary record's key, and
+// which ID it holds.
+func isColdDictionaryKey(key []byte) (uint32, bool) {
+	if !bytes.HasPrefix(key, coldDictionaryPrefix) || len(key) != len(coldDictionaryPrefix)+4 {
+		return 0, false
+	}
+	return binary.BigEndian.Uint32(key[len(coldDictionaryPrefix):]), true
+}
+
+// betweenTierWrites is called after a record lands in the cold store and
+// before its warm counterpart is written. It is nil outside tests, which set
+// it to stand in for a crash between the two writes.
+var betweenTierWrites func(stage string) error
+
+func crashPoint(stage string) error {
+	if betweenTierWrites != nil {
+		return betweenTierWrites(stage)
+	}
+	return nil
+}
+
+// --- opening ----------------------------------------------------------------
+
+// openManaged opens a database whose topology the driver manages, given its
+// warm store, already open. It decides from the warm store alone what kind of
+// database this is, and only then touches the cold path. The order matters
+// twice over:
+//
+//   - The warm store is inspected before anything writes to it. Whether it has
+//     any keys at all is what separates a new database from a legacy single
+//     store (see below), and the startup genesis flush, which runs right after
+//     the driver opens, would make every new database look legacy.
+//
+//   - Whether the cold store is expected to exist is decided before the cold
+//     path is opened, because opening a goleveldb path creates it. A database
+//     whose warm store records a tiered layout must never find a new, empty
+//     cold store where its history should be: every historical read would
+//     answer nil, and nil is a legitimate answer. So the cold path is checked
+//     on disk first, and opened with ErrorIfMissing unless this is the one
+//     case that is meant to create it, a new tiered database.
+//
+// The warm topology record is always written last. It is the commit point of
+// a new database, as warm is of every block.
+func openManaged(config *DriverConfig, warm *tmdb.GoLevelDB) (*Driver, error) {
+	warmPath := tierPath(config.Dir, config.Name)
+	d := &Driver{
+		session:  warm,
+		cold:     warm,
+		warmPath: warmPath,
+		mode:     config.Mode,
+		binary:   config.Binary,
+	}
+
+	raw, err := warm.Get(warmTopologyKey)
+	if err != nil {
+		return nil, fmt.Errorf("cannot read the topology of the warm store %s: %w", warmPath, err)
+	}
+
+	if raw != nil {
+		t, err := decodeWarmTopology(raw)
+		if err != nil {
+			return nil, topologyRefusal("the topology record of the warm store %s cannot be read: %v. "+
+				"Run the binary that wrote it, or a later one", warmPath, err)
+		}
+		switch t.Layout {
+		case LayoutSingle:
+			if err := checkKnownEncoding("warm", warmPath, t.Encoding); err != nil {
+				return nil, err
+			}
+			if config.Cold != nil {
+				return nil, refuseSplit(config, warmPath, false)
+			}
+			d.topology = &t
+			return d, nil
+		default: // LayoutTiered; decodeWarmTopology refuses any other.
+			return openColdOfTiered(config, d, warmPath, t)
+		}
+	}
+
+	// No topology record. KTD13: "fresh" means the warm store has no keys at
+	// all. A warm store that has keys but no record was written by a binary
+	// that did not record topology, and that binary only ever wrote a single
+	// store.
+	empty, err := storeIsEmpty(warm)
+	if err != nil {
+		return nil, fmt.Errorf("cannot inspect the warm store %s: %w", warmPath, err)
+	}
+	if !empty {
+		return adoptLegacy(config, d, warmPath)
+	}
+	if config.Cold == nil {
+		t, err := newTopology(LayoutSingle)
+		if err != nil {
+			return nil, err
+		}
+		if err := writeWarmTopology(warm, warmPath, t); err != nil {
+			return nil, err
+		}
+		d.topology = &t
+		return d, nil
+	}
+	return initTiered(config, d, warmPath)
+}
+
+// adoptLegacy records a warm store that has keys and no topology as the
+// single store it is. This is the one write a single-store deployment makes
+// that it did not make before topology existed, and it is deliberate: once
+// the layout is on disk, a cold path configured later is refused, instead of
+// splitting a store that holds its own history and sending every historical
+// read to an empty tier. The record lives under [5], which no application read
+// or iteration reaches.
+func adoptLegacy(config *DriverConfig, d *Driver, warmPath string) (*Driver, error) {
+	// Every single store the old binary wrote holds history: the startup
+	// genesis flush writes [0], [1] and [2] together. A store with state and
+	// no history is the warm half of a tiered database written before
+	// topology was recorded, whose cold store cannot be verified. Recording it
+	// as a single store would let it run without its history, and every
+	// historical read would answer nil.
+	hasHistory, err := hasKeyWithPrefix(d.session, cDataWithHeightPrefix)
+	if err != nil {
+		return nil, fmt.Errorf("cannot inspect the warm store %s: %w", warmPath, err)
+	}
+	if !hasHistory {
+		return nil, topologyRefusal("the warm store %s holds state but no history and no topology record. "+
+			"A single store always holds its history, so this is the warm half of a two-store database written before "+
+			"stores recorded their topology, and there is no way to verify which cold store belongs to it. "+
+			"Start a new database with this binary", warmPath)
+	}
+
+	t, err := newTopology(LayoutSingle)
+	if err != nil {
+		return nil, err
+	}
+	if err := writeWarmTopology(d.session, warmPath, t); err != nil {
+		return nil, err
+	}
+	if config.Cold != nil {
+		return nil, refuseSplit(config, warmPath, true)
+	}
+	d.topology = &t
+	return d, nil
+}
+
+func refuseSplit(config *DriverConfig, warmPath string, legacy bool) error {
+	what := "records a single-store layout"
+	if legacy {
+		what = "was written by a binary that kept everything in one store, and is now recorded as a single store"
+	}
+	return topologyRefusal("the warm store %s %s: its history is inside it, and it cannot be split. "+
+		"%s=%s would send every historical read to the cold store %s, which does not hold this database's history. "+
+		"Unset %s to keep running this database, or start a new database to use two stores",
+		warmPath, what, coldDirVariable, config.Cold.Dir, tierPath(config.Cold.Dir, config.Cold.Name), coldDirVariable)
+}
+
+// openColdOfTiered opens the cold store of a database whose warm store records a
+// tiered layout. The cold store must already exist: nothing on the cold path
+// is created, because a new cold store here would be an empty history.
+func openColdOfTiered(config *DriverConfig, d *Driver, warmPath string, t Topology) (*Driver, error) {
+	if config.Cold == nil {
+		return nil, topologyRefusal("the warm store %s records a tiered layout (run %s): its history is in a separate cold store, "+
+			"but %s is not set. Set %s to the directory that holds this database's cold store; "+
+			"without it every historical read would find no history",
+			warmPath, t.Identity, coldDirVariable, coldDirVariable)
+	}
+	coldPath := tierPath(config.Cold.Dir, config.Cold.Name)
+
+	state, err := inspectColdPath(coldPath)
+	if err != nil {
+		return nil, err
+	}
+	if state != coldPathDatabase {
+		what := "there is no cold store"
+		if state == coldPathUnrecognised {
+			what = "the directory holds files but no database"
+		}
+		return nil, topologyRefusal("the warm store %s records a tiered layout (run %s), but at %s (%s=%s) %s. "+
+			"Point %s at the directory that holds this database's cold store, or restore the cold store there. "+
+			"Nothing was created on the cold path",
+			warmPath, t.Identity, coldPath, coldDirVariable, config.Cold.Dir, what, coldDirVariable)
+	}
+
+	opts := durableOptions(config.Cold.Options)
+	// A second guard: if the store vanished since it was inspected, fail
+	// rather than create an empty one.
+	opts.ErrorIfMissing = true
+	cold, err := tmdb.NewGoLevelDBWithOpts(config.Cold.Name, config.Cold.Dir, opts)
+	if err != nil {
+		return nil, fmt.Errorf("cannot open the cold store %s: %w", coldPath, err)
+	}
+	d.cold, d.tiered, d.coldPath = cold, true, coldPath
+
+	if err := verifyColdAgainst(d, warmPath, t); err != nil {
+		_ = cold.Close()
+		return nil, err
+	}
+	d.topology = &t
+	return d, nil
+}
+
+// verifyColdAgainst checks that the cold store is the one the warm topology
+// describes: the same run, the same encoding, the same dictionaries.
+func verifyColdAgainst(d *Driver, warmPath string, t Topology) error {
+	raw, err := d.cold.Get(coldIdentityKey)
+	if err != nil {
+		return fmt.Errorf("cannot read the identity of the cold store %s: %w", d.coldPath, err)
+	}
+	if raw == nil {
+		return topologyRefusal("the cold store %s holds no identity record, so it is not the cold store of run %s "+
+			"that the warm store %s records. Point %s at the directory that holds this database's cold store",
+			d.coldPath, t.Identity, warmPath, coldDirVariable)
+	}
+	c, err := decodeColdIdentity(raw)
+	if err != nil {
+		return topologyRefusal("the identity record of the cold store %s cannot be read: %v. "+
+			"Run the binary that wrote it, or a later one", d.coldPath, err)
+	}
+	if c.Identity != t.Identity {
+		return topologyRefusal("the cold store %s belongs to run %s, but the warm store %s belongs to run %s. "+
+			"The two stores were not created together. Point %s at the directory that holds run %s's cold store",
+			d.coldPath, c.Identity, warmPath, t.Identity, coldDirVariable, t.Identity)
+	}
+	if err := checkEncodingsAgree(warmPath, t.Encoding, d.coldPath, c.Encoding); err != nil {
+		return err
+	}
+	dicts, err := readColdDictionaries(d.cold, d.coldPath)
+	if err != nil {
+		return err
+	}
+	return checkRegistriesAgree(warmPath, t.Dictionaries, d.coldPath, dicts)
+}
+
+// checkEncodingsAgree refuses two stores that disagree on the encoding before
+// it refuses a version it does not know, so that a disagreement names both
+// versions, whichever of them is unknown.
+func checkEncodingsAgree(warmPath string, warm EncodingVersion, coldPath string, cold EncodingVersion) error {
+	if warm != cold {
+		return topologyRefusal("the warm store %s records cold encoding version %s, but the cold store %s records version %s. "+
+			"The two stores disagree on how history is stored, and neither can be trusted to decode it; "+
+			"restore the pair from the same run",
+			warmPath, warm, coldPath, cold)
+	}
+	if err := checkKnownEncoding("warm", warmPath, warm); err != nil {
+		return err
+	}
+	return checkKnownEncoding("cold", coldPath, cold)
+}
+
+func checkKnownEncoding(tier, path string, v EncodingVersion) error {
+	if v.known() {
+		return nil
+	}
+	return topologyRefusal("the %s store %s records cold encoding version %s, which this binary does not know "+
+		"(it knows only version %s). Run a binary that reads encoding version %s",
+		tier, path, v, EncodingRaw, v)
+}
+
+// initTiered creates a new tiered database: an empty warm store and a cold
+// path. It writes the cold identity first and the warm topology second. If the
+// process dies in between, the next start finds an empty warm store again, and
+// a cold store that holds nothing but topology, which it completes.
+func initTiered(config *DriverConfig, d *Driver, warmPath string) (*Driver, error) {
+	coldPath := tierPath(config.Cold.Dir, config.Cold.Name)
+	state, err := inspectColdPath(coldPath)
+	if err != nil {
+		return nil, err
+	}
+	if state == coldPathUnrecognised {
+		return nil, refuseStranger(config, warmPath, coldPath, "files but no database")
+	}
+
+	opts := durableOptions(config.Cold.Options)
+	if state == coldPathAbsent {
+		// A second guard: if a store appeared since the path was inspected,
+		// it is not ours to adopt unexamined.
+		opts.ErrorIfExist = true
+	} else {
+		opts.ErrorIfMissing = true
+	}
+	cold, err := tmdb.NewGoLevelDBWithOpts(config.Cold.Name, config.Cold.Dir, opts)
+	if err != nil {
+		return nil, fmt.Errorf("cannot open the cold store %s: %w", coldPath, err)
+	}
+	d.cold, d.tiered, d.coldPath = cold, true, coldPath
+
+	t, err := initColdTier(config, d, warmPath)
+	if err == nil {
+		err = writeWarmTopology(d.session, warmPath, t)
+	}
+	if err != nil {
+		_ = cold.Close()
+		return nil, err
+	}
+	d.topology = &t
+	return d, nil
+}
+
+// initColdTier makes sure the cold store holds this database's identity, and
+// returns the warm topology that matches it.
+//
+// An existing cold store next to an empty warm store is adopted in exactly two
+// cases, both of which hold nothing that could be misread:
+//
+//   - it holds no keys at all, the trace of an init that died after creating
+//     the store and before writing to it; or
+//
+//   - it holds only topology records -- the identity, and dictionaries -- the
+//     trace of an init that died between its cold and warm writes. Its
+//     identity is adopted, and the warm record completes the init.
+//
+// Anything else -- history, a watermark, any other key -- means the cold store
+// belongs to a database that got further than its init, which a new database
+// must never adopt. Nothing is ever half-accepted: the store is either
+// complete after this, or refused.
+func initColdTier(config *DriverConfig, d *Driver, warmPath string) (Topology, error) {
+	var hasIdentity bool
+	var foreign string
+	it, err := d.cold.Iterator(nil, nil)
+	if err != nil {
+		return Topology{}, fmt.Errorf("cannot inspect the cold store %s: %w", d.coldPath, err)
+	}
+scan:
+	for ; it.Valid(); it.Next() {
+		key := it.Key()
+		if bytes.Equal(key, coldIdentityKey) {
+			hasIdentity = true
+			continue
+		}
+		if _, ok := isColdDictionaryKey(key); ok {
+			continue
+		}
+		switch {
+		case bytes.HasPrefix(key, cDataWithHeightPrefix):
+			foreign = "history records"
+		case bytes.Equal(key, watermarkKey):
+			foreign = "a cold watermark"
+		default:
+			foreign = fmt.Sprintf("records that are not tier topology (the first is key %x)", key)
+		}
+		break scan
+	}
+	iterErr := it.Error()
+	_ = it.Close()
+	if iterErr != nil {
+		return Topology{}, fmt.Errorf("cannot inspect the cold store %s: %w", d.coldPath, iterErr)
+	}
+	if foreign != "" {
+		return Topology{}, refuseStranger(config, warmPath, d.coldPath, foreign)
+	}
+
+	dicts, err := readColdDictionaries(d.cold, d.coldPath)
+	if err != nil {
+		return Topology{}, err
+	}
+
+	if !hasIdentity {
+		if len(dicts) > 0 {
+			// An init writes the identity before any dictionary, so this is
+			// not a state an init of this kind leaves behind.
+			return Topology{}, refuseStranger(config, warmPath, d.coldPath, "dictionaries but no identity record")
+		}
+		t, err := newTopology(LayoutTiered)
+		if err != nil {
+			return Topology{}, err
+		}
+		if err := d.cold.SetSync(coldIdentityKey, encodeColdIdentity(coldIdentity{Identity: t.Identity, Encoding: t.Encoding})); err != nil {
+			return Topology{}, fmt.Errorf("cannot write the identity of the cold store %s: %w", d.coldPath, err)
+		}
+		if err := crashPoint("init"); err != nil {
+			return Topology{}, err
+		}
+		return t, nil
+	}
+
+	raw, err := d.cold.Get(coldIdentityKey)
+	if err != nil {
+		return Topology{}, fmt.Errorf("cannot read the identity of the cold store %s: %w", d.coldPath, err)
+	}
+	c, err := decodeColdIdentity(raw)
+	if err != nil {
+		return Topology{}, topologyRefusal("the identity record of the cold store %s cannot be read: %v. "+
+			"Run the binary that wrote it, or a later one", d.coldPath, err)
+	}
+	if err := checkKnownEncoding("cold", d.coldPath, c.Encoding); err != nil {
+		return Topology{}, err
+	}
+	t := Topology{Layout: LayoutTiered, Identity: c.Identity, Encoding: c.Encoding}
+	for _, dict := range dicts {
+		t.Dictionaries = append(t.Dictionaries, DictionaryEntry{ID: dict.ID, Digest: sha256.Sum256(dict.Bytes)})
+	}
+	return t, nil
+}
+
+func refuseStranger(config *DriverConfig, warmPath, coldPath, holds string) error {
+	return topologyRefusal("the warm store %s is empty, so this is a new database, but the cold store %s (%s=%s) "+
+		"already exists and holds %s. A new database never adopts another database's cold store. "+
+		"Move that store aside, or point %s at an empty directory",
+		warmPath, coldPath, coldDirVariable, config.Cold.Dir, holds, coldDirVariable)
+}
+
+func newTopology(layout Layout) (Topology, error) {
+	id, err := newRunIdentity()
+	if err != nil {
+		return Topology{}, err
+	}
+	return Topology{Layout: layout, Identity: id, Encoding: encodingForNewStores}, nil
+}
+
+func writeWarmTopology(warm tmdb.DB, warmPath string, t Topology) error {
+	encoded, err := encodeWarmTopology(t)
+	if err != nil {
+		return fmt.Errorf("cannot encode the topology of the warm store %s: %w", warmPath, err)
+	}
+	if err := warm.SetSync(warmTopologyKey, encoded); err != nil {
+		return fmt.Errorf("cannot write the topology of the warm store %s: %w", warmPath, err)
+	}
+	return nil
+}
+
+// coldPathState is what is on disk where the cold store should be.
+type coldPathState int
+
+const (
+	// coldPathAbsent: no directory, an empty one, or one holding only the
+	// lock and log files goleveldb creates before it reads anything.
+	coldPathAbsent coldPathState = iota
+	// coldPathDatabase: a goleveldb database, recognised by its CURRENT file.
+	coldPathDatabase
+	// coldPathUnrecognised: files, but no database.
+	coldPathUnrecognised
+)
+
+// inspectColdPath looks at the cold store's directory without opening it.
+// goleveldb creates the directory, a LOCK and a LOG file before it checks
+// whether a database exists, even with ErrorIfMissing set, so opening the path
+// is not a way to find out whether there is anything there.
+func inspectColdPath(path string) (coldPathState, error) {
+	fi, err := os.Stat(path)
+	if os.IsNotExist(err) {
+		return coldPathAbsent, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("cannot inspect the cold store path %s: %w", path, err)
+	}
+	if !fi.IsDir() {
+		return 0, topologyRefusal("the cold store path %s is not a directory. Point %s at the directory that holds the cold store",
+			path, coldDirVariable)
+	}
+	entries, err := os.ReadDir(path)
+	if err != nil {
+		return 0, fmt.Errorf("cannot inspect the cold store path %s: %w", path, err)
+	}
+	state := coldPathAbsent
+	for _, e := range entries {
+		name := e.Name()
+		switch {
+		case name == "CURRENT" || strings.HasPrefix(name, "CURRENT."):
+			return coldPathDatabase, nil
+		case name == "LOCK" || name == "LOG":
+		default:
+			state = coldPathUnrecognised
+		}
+	}
+	return state, nil
+}
+
+func storeIsEmpty(db tmdb.DB) (bool, error) {
+	it, err := db.Iterator(nil, nil)
+	if err != nil {
+		return false, err
+	}
+	defer it.Close()
+	empty := !it.Valid()
+	return empty, it.Error()
+}
+
+func hasKeyWithPrefix(db tmdb.DB, prefix []byte) (bool, error) {
+	end := append([]byte{}, prefix...)
+	end[len(end)-1]++
+	it, err := db.Iterator(prefix, end)
+	if err != nil {
+		return false, err
+	}
+	defer it.Close()
+	found := it.Valid()
+	return found, it.Error()
+}
+
+// --- dictionaries -----------------------------------------------------------
+
+// readColdDictionaries reads every dictionary in the cold store, in ascending
+// ID order. A record that cannot be read is a refusal, never a skipped entry:
+// a dictionary that is silently missing makes every value compressed with it
+// undecodable.
+func readColdDictionaries(cold tmdb.DB, coldPath string) ([]Dictionary, error) {
+	end := append([]byte{}, coldDictionaryPrefix...)
+	end[len(end)-1]++
+	it, err := cold.Iterator(coldDictionaryPrefix, end)
+	if err != nil {
+		return nil, fmt.Errorf("cannot read the dictionaries of the cold store %s: %w", coldPath, err)
+	}
+	defer it.Close()
+	var out []Dictionary
+	for ; it.Valid(); it.Next() {
+		id, ok := isColdDictionaryKey(it.Key())
+		if !ok || id == 0 {
+			return nil, topologyRefusal("the cold store %s holds a dictionary record under key %x, which is not a valid dictionary key",
+				coldPath, it.Key())
+		}
+		dict, err := decodeColdDictionary(it.Value())
+		if err != nil {
+			return nil, topologyRefusal("dictionary %d in the cold store %s cannot be read: %v. "+
+				"Run the binary that wrote it, or a later one", id, coldPath, err)
+		}
+		out = append(out, Dictionary{ID: id, Bytes: dict})
+	}
+	if err := it.Error(); err != nil {
+		return nil, fmt.Errorf("cannot read the dictionaries of the cold store %s: %w", coldPath, err)
+	}
+	return out, nil
+}
+
+// checkRegistriesAgree refuses a warm registry and a set of cold dictionaries
+// that differ in any ID or any byte.
+func checkRegistriesAgree(warmPath string, registry []DictionaryEntry, coldPath string, dicts []Dictionary) error {
+	warm := map[uint32][sha256.Size]byte{}
+	for _, e := range registry {
+		warm[e.ID] = e.Digest
+	}
+	cold := map[uint32][sha256.Size]byte{}
+	for _, d := range dicts {
+		cold[d.ID] = sha256.Sum256(d.Bytes)
+	}
+	var onlyWarm, onlyCold, differ []uint32
+	for id, digest := range warm {
+		c, ok := cold[id]
+		switch {
+		case !ok:
+			onlyWarm = append(onlyWarm, id)
+		case c != digest:
+			differ = append(differ, id)
+		}
+	}
+	for id := range cold {
+		if _, ok := warm[id]; !ok {
+			onlyCold = append(onlyCold, id)
+		}
+	}
+	if len(onlyWarm)+len(onlyCold)+len(differ) == 0 {
+		return nil
+	}
+	var parts []string
+	if len(onlyWarm) > 0 {
+		parts = append(parts, fmt.Sprintf("registered in the warm store but missing from the cold store: %s", idList(onlyWarm)))
+	}
+	if len(onlyCold) > 0 {
+		parts = append(parts, fmt.Sprintf("in the cold store but not registered in the warm store: %s", idList(onlyCold)))
+	}
+	if len(differ) > 0 {
+		parts = append(parts, fmt.Sprintf("registered with different bytes in the two stores: %s", idList(differ)))
+	}
+	return topologyRefusal("the warm store %s and the cold store %s disagree on the cold encoding's dictionaries (%s). "+
+		"A value compressed with a dictionary can only be decoded with those exact bytes; restore the pair from the same run",
+		warmPath, coldPath, strings.Join(parts, "; "))
+}
+
+func idList(ids []uint32) string {
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	s := make([]string, len(ids))
+	for i, id := range ids {
+		s[i] = fmt.Sprintf("%d", id)
+	}
+	return "IDs " + strings.Join(s, ", ")
+}
+
+// Topology returns the database's topology, and false when the driver was
+// opened without managing it.
+func (d *Driver) Topology() (Topology, bool) {
+	d.topologyMu.Lock()
+	defer d.topologyMu.Unlock()
+	if d.topology == nil {
+		return Topology{}, false
+	}
+	return d.topology.clone(), true
+}
+
+// AddDictionary registers a dictionary for the cold encoding under id. It
+// writes the dictionary to the cold store first and the registry to the warm
+// store second, both with SetSync, so the warm store never registers a
+// dictionary the cold store does not hold. It stores the bytes as given;
+// whether they are a usable dictionary is for the encoding to judge.
+//
+// A crash between the two writes leaves a dictionary in the cold store that
+// the warm store does not register, and the next open refuses the pair.
+func (d *Driver) AddDictionary(id uint32, dict []byte) error {
+	d.topologyMu.Lock()
+	defer d.topologyMu.Unlock()
+	if d.topology == nil {
+		return errors.New("cannot register a dictionary: the driver was opened without managing its topology")
+	}
+	if !d.tiered {
+		return fmt.Errorf("cannot register dictionary %d: this database is a single store, and dictionaries belong to a cold store", id)
+	}
+	if id == 0 {
+		return errors.New("cannot register a dictionary under ID 0, which means no dictionary")
+	}
+	if len(dict) == 0 {
+		return fmt.Errorf("cannot register dictionary %d: it is empty", id)
+	}
+	for _, e := range d.topology.Dictionaries {
+		if e.ID == id {
+			return fmt.Errorf("cannot register dictionary %d: a dictionary with that ID is already registered", id)
+		}
+	}
+	existing, err := d.cold.Get(coldDictionaryKey(id))
+	if err != nil {
+		return fmt.Errorf("cannot read the cold store %s: %w", d.coldPath, err)
+	}
+	if existing != nil {
+		return fmt.Errorf("cannot register dictionary %d: the cold store %s already holds a dictionary with that ID", id, d.coldPath)
+	}
+
+	next := d.topology.clone()
+	next.Dictionaries = append(next.Dictionaries, DictionaryEntry{ID: id, Digest: sha256.Sum256(dict)})
+	sort.Slice(next.Dictionaries, func(i, j int) bool { return next.Dictionaries[i].ID < next.Dictionaries[j].ID })
+	encoded, err := encodeWarmTopology(next)
+	if err != nil {
+		return err
+	}
+
+	if err := d.cold.SetSync(coldDictionaryKey(id), encodeColdDictionary(dict)); err != nil {
+		return fmt.Errorf("cannot write dictionary %d to the cold store %s: %w", id, d.coldPath, err)
+	}
+	if err := crashPoint("dictionary"); err != nil {
+		return err
+	}
+	if err := d.session.SetSync(warmTopologyKey, encoded); err != nil {
+		return fmt.Errorf("dictionary %d is in the cold store %s, but registering it in the warm store failed: %w", id, d.coldPath, err)
+	}
+	d.topology = &next
+	return nil
+}
+
+// Dictionaries returns every dictionary of the cold encoding, in ascending ID
+// order, read from the cold store and checked against the warm registry.
+func (d *Driver) Dictionaries() ([]Dictionary, error) {
+	d.topologyMu.Lock()
+	defer d.topologyMu.Unlock()
+	if d.topology == nil || !d.tiered {
+		return nil, nil
+	}
+	dicts, err := readColdDictionaries(d.cold, d.coldPath)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkRegistriesAgree(d.warmPath, d.topology.Dictionaries, d.coldPath, dicts); err != nil {
+		return nil, err
+	}
+	return dicts, nil
+}

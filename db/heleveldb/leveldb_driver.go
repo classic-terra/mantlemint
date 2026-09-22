@@ -33,8 +33,17 @@ type Driver struct {
 	// values even when they would share one store.
 	tiered bool
 
-	// coldPath is where the cold store lives, for error messages.
+	// coldPath is where the cold store lives, for error messages. warmPath
+	// is where the warm store lives, set only when the driver manages its
+	// topology, for the same reason.
 	coldPath string
+	warmPath string
+
+	// topology is what the warm store records about the database, loaded and
+	// checked against the cold store when the driver opened. It is nil when
+	// the driver does not manage its topology; see DriverConfig.ManageTopology.
+	topologyMu sync.Mutex
+	topology   *Topology
 
 	mode   int
 	binary BinaryIdentity
@@ -158,6 +167,15 @@ func NewLevelDBDriver(config *DriverConfig) (*Driver, error) {
 	}
 	if err != nil {
 		return nil, err
+	}
+
+	if config.ManageTopology {
+		d, err := openManaged(config, ldb)
+		if err != nil {
+			_ = ldb.Close()
+			return nil, err
+		}
+		return d, nil
 	}
 
 	d := &Driver{

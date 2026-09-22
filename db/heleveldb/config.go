@@ -22,6 +22,15 @@ type DriverConfig struct {
 	// records it, so a resumed run can tell whether the same binary wrote the
 	// block it is about to apply again.
 	Binary BinaryIdentity
+
+	// ManageTopology makes the driver read, check and record which stores the
+	// database is made of (topology.go) before it returns, and refuse to open
+	// any pairing of stores that does not match what the database records.
+	// Production sets it. Without it the driver neither reads nor writes a
+	// topology record and opens the configured stores as they are, which is
+	// how the characterization tests keep seeing the store byte for byte as
+	// the single-store binary wrote it.
+	ManageTopology bool
 }
 
 // TierConfig locates one store: <Dir>/<Name>.db.

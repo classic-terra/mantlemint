@@ -1,10 +1,16 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,6 +21,7 @@ import (
 	tendermint "github.com/tendermint/tendermint/types"
 	tmdb "github.com/tendermint/tm-db"
 	blockFeeder "github.com/terra-money/mantlemint/block_feed"
+	"github.com/terra-money/mantlemint/config"
 	"github.com/terra-money/mantlemint/db/heleveldb"
 	"github.com/terra-money/mantlemint/db/hld"
 	"github.com/terra-money/mantlemint/db/safe_batch"
@@ -529,4 +536,120 @@ func TestTheWatermarkNamesABlockByItsBlockIDHash(t *testing.T) {
 
 	assert.Equal(t, []byte(own), blockHash(&blockFeeder.BlockResult{Block: block}), "no BlockID")
 	assert.Equal(t, []byte(own), blockHash(&blockFeeder.BlockResult{Block: block, BlockID: &tendermint.BlockID{}}), "an empty BlockID")
+}
+
+// --- tier topology at startup -----------------------------------------------
+
+// startupEnv sets the variables run() reads, for a home whose block feed is
+// the RPC feed at feedURL. The genesis file does not exist: a start that got
+// past the database would fail reading it, with a different message.
+func startupEnv(t *testing.T, home, coldDir, feedURL string) {
+	t.Helper()
+
+	t.Setenv("GENESIS_PATH", filepath.Join(home, "genesis.json"))
+	t.Setenv("MANTLEMINT_HOME", home)
+	t.Setenv("CHAIN_ID", "columbus-5")
+	t.Setenv("MANTLEMINT_DB", "mantlemint")
+	t.Setenv("INDEXER_DB", "indexer")
+	t.Setenv("DISABLE_SYNC", "false")
+	t.Setenv("BLOCK_SOURCE", "rpc")
+	t.Setenv("RPC_ENDPOINTS", feedURL)
+	t.Setenv("WS_ENDPOINTS", strings.Replace(feedURL, "http://", "ws://", 1)+"/websocket")
+	t.Setenv("MANTLEMINT_COLD_DIR", coldDir)
+
+	configDir := filepath.Join(home, "config")
+	require.NoError(t, os.MkdirAll(configDir, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(configDir, "app.toml"), []byte(""), 0o600))
+}
+
+// runCapturingLog runs run() and returns its exit code and what it logged.
+func runCapturingLog(t *testing.T) (int, string) {
+	t.Helper()
+
+	var buf bytes.Buffer
+	log.SetOutput(&buf)
+	defer log.SetOutput(os.Stderr)
+
+	code := run()
+	return code, buf.String()
+}
+
+// countingFeed stands in for every block source endpoint, and counts every
+// request made of it, so a test can show that nothing was fetched.
+func countingFeed(t *testing.T) (*httptest.Server, *atomic.Int64) {
+	t.Helper()
+
+	var hits atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(srv.Close)
+
+	return srv, &hits
+}
+
+func createDatabase(t *testing.T, home, coldDir string) heleveldb.Topology {
+	t.Helper()
+
+	ldb, err := openDatabase(config.Config{Home: home, MantlemintDB: "mantlemint", ColdDir: coldDir})
+	require.NoError(t, err)
+	top, ok := ldb.Topology()
+	require.True(t, ok)
+	require.NoError(t, ldb.Close())
+
+	return top
+}
+
+// Every refusal happens before the first block is fetched. run() opens the
+// database right after reading its configuration, so it returns before the
+// genesis document is read and before the block feed exists.
+func TestATieredDatabaseStartedWithoutItsColdStoreIsRefusedBeforeTheBlockFeed(t *testing.T) {
+	home, cold := t.TempDir(), t.TempDir()
+	top := createDatabase(t, home, cold)
+	require.Equal(t, heleveldb.LayoutTiered, top.Layout)
+
+	feed, hits := countingFeed(t)
+	startupEnv(t, home, "", feed.URL)
+
+	code, logged := runCapturingLog(t)
+
+	assert.Equal(t, exitError, code)
+	assert.Contains(t, logged, heleveldb.ErrTopology.Error())
+	assert.Contains(t, logged, "MANTLEMINT_COLD_DIR is not set")
+	assert.Contains(t, logged, top.Identity.String())
+	assert.NotContains(t, logged, "genesis", "the start got past the database")
+	assert.Zero(t, hits.Load(), "the block feed was contacted")
+}
+
+func TestASingleStoreStartedWithAColdPathIsRefusedBeforeTheBlockFeed(t *testing.T) {
+	home := t.TempDir()
+	require.Equal(t, heleveldb.LayoutSingle, createDatabase(t, home, "").Layout)
+
+	cold := filepath.Join(t.TempDir(), "cold")
+	feed, hits := countingFeed(t)
+	startupEnv(t, home, cold, feed.URL)
+
+	code, logged := runCapturingLog(t)
+
+	assert.Equal(t, exitError, code)
+	assert.Contains(t, logged, heleveldb.ErrTopology.Error())
+	assert.Contains(t, logged, "Unset MANTLEMINT_COLD_DIR")
+	assert.NotContains(t, logged, "cannot read the genesis document", "the start got past the database")
+	assert.Zero(t, hits.Load(), "the block feed was contacted")
+	_, err := os.Stat(cold)
+	assert.True(t, os.IsNotExist(err), "the refused start created the cold path")
+}
+
+func TestOpenDatabaseRecordsTheTopologyOfANewDatabase(t *testing.T) {
+	home, cold := t.TempDir(), t.TempDir()
+	created := createDatabase(t, home, cold)
+
+	ldb, err := openDatabase(config.Config{Home: home, MantlemintDB: "mantlemint", ColdDir: cold})
+	require.NoError(t, err)
+	defer ldb.Close()
+	reopened, ok := ldb.Topology()
+	require.True(t, ok)
+	assert.Equal(t, created, reopened)
+	assert.True(t, ldb.Tiered())
 }

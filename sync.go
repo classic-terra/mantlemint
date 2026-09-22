@@ -69,6 +69,20 @@ func run() int {
 	}
 	mantlemintConfig.Print()
 
+	// The database opens before anything else is set up, so that a pairing
+	// of stores that does not match what the database records is refused
+	// before the genesis flush writes to it and before the block feed is
+	// created. See openDatabase.
+	ldb, ldbErr := openDatabase(mantlemintConfig)
+	if ldbErr != nil {
+		if errors.Is(ldbErr, heleveldb.ErrTopology) {
+			log.Printf("[sync] %v", ldbErr)
+		} else {
+			log.Printf("[sync] cannot open the mantlemint database: %v", ldbErr)
+		}
+		return exitError
+	}
+
 	// Signals break the loop at the top of an iteration, never inside one. A
 	// signal taken mid-block would leave the indexer at H with state at H-1.
 	ctx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -82,31 +96,6 @@ func run() int {
 	sdkConfig.SetBech32PrefixForConsensusNode(core.Bech32PrefixConsAddr, core.Bech32PrefixConsPub)
 	sdkConfig.SetAddressVerifier(core.AddressVerifier)
 	sdkConfig.Seal()
-
-	driverConfig := &heleveldb.DriverConfig{
-		Name:   mantlemintConfig.MantlemintDB,
-		Dir:    mantlemintConfig.Home,
-		Mode:   heleveldb.DriverModeKeySuffixDesc,
-		Binary: heleveldb.BinaryIdentity{Version: Version, Commit: Commit},
-	}
-	if mantlemintConfig.ColdDir != "" {
-		driverConfig.Cold = &heleveldb.TierConfig{
-			Name: mantlemintConfig.MantlemintDB,
-			Dir:  mantlemintConfig.ColdDir,
-		}
-		log.Printf("[sync] state in %s, history in %s",
-			filepath.Join(mantlemintConfig.Home, mantlemintConfig.MantlemintDB+".db"),
-			filepath.Join(mantlemintConfig.ColdDir, mantlemintConfig.MantlemintDB+".db"))
-	} else {
-		log.Printf("[sync] state and history in one store, %s",
-			filepath.Join(mantlemintConfig.Home, mantlemintConfig.MantlemintDB+".db"))
-	}
-
-	ldb, ldbErr := heleveldb.NewLevelDBDriver(driverConfig)
-	if ldbErr != nil {
-		log.Printf("[sync] cannot open the mantlemint database: %v", ldbErr)
-		return exitError
-	}
 
 	var hldb = hld.ApplyHeightLimitedDB(
 		ldb,
@@ -325,6 +314,44 @@ func run() int {
 		log.Printf("[sync] %v", syncErr)
 		return exitInjectFailed
 	}
+}
+
+// openDatabase opens the mantlemint database with its topology managed: the
+// driver reads which stores the database is made of, and refuses any pairing
+// of stores that does not match -- a tiered database without its cold store, a
+// single store with a cold path, a cold store from another run -- before it
+// returns, so before anything writes to either store. A new database records
+// its topology here.
+func openDatabase(cfg config.Config) (*heleveldb.Driver, error) {
+	driverConfig := &heleveldb.DriverConfig{
+		Name:           cfg.MantlemintDB,
+		Dir:            cfg.Home,
+		Mode:           heleveldb.DriverModeKeySuffixDesc,
+		Binary:         heleveldb.BinaryIdentity{Version: Version, Commit: Commit},
+		ManageTopology: true,
+	}
+	if cfg.ColdDir != "" {
+		driverConfig.Cold = &heleveldb.TierConfig{
+			Name: cfg.MantlemintDB,
+			Dir:  cfg.ColdDir,
+		}
+		log.Printf("[sync] state in %s, history in %s",
+			filepath.Join(cfg.Home, cfg.MantlemintDB+".db"),
+			filepath.Join(cfg.ColdDir, cfg.MantlemintDB+".db"))
+	} else {
+		log.Printf("[sync] state and history in one store, %s",
+			filepath.Join(cfg.Home, cfg.MantlemintDB+".db"))
+	}
+
+	ldb, err := heleveldb.NewLevelDBDriver(driverConfig)
+	if err != nil {
+		return nil, err
+	}
+	if t, ok := ldb.Topology(); ok {
+		log.Printf("[sync] database layout %s, run %s, cold encoding version %s, %d dictionaries",
+			t.Layout, t.Identity, t.Encoding, len(t.Dictionaries))
+	}
+	return ldb, nil
 }
 
 // syncLoop is everything the block loop touches. It is a struct so the loop can
