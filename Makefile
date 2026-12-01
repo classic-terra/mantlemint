@@ -2,7 +2,9 @@
 
 VERSION := $(shell echo $(shell git describe --tags) | sed 's/^v//')
 COMMIT := $(shell git log -1 --format='%H')
-GO_VERSION := $(shell cat go.mod | grep -E 'go [0-9].[0-9]+' | cut -d ' ' -f 2)
+# Toolchain used for container builds. Keep in sync with the Dockerfile default;
+# go.mod only states the minimum version.
+GO_VERSION := 1.24.13
 DOCKER := $(shell which docker)
 BUILDDIR ?= $(CURDIR)/build
 
@@ -57,6 +59,7 @@ build-release-amd64: go.sum
 	$(DOCKER) buildx create --name mantlemint-builder || true
 	$(DOCKER) buildx use mantlemint-builder
 	$(DOCKER) buildx build \
+		--platform linux/amd64 \
 		--build-arg GO_VERSION=$(GO_VERSION) \
 		--build-arg GIT_VERSION=$(VERSION) \
 		--build-arg GIT_COMMIT=$(COMMIT) \
@@ -68,7 +71,7 @@ build-release-amd64: go.sum
 		--load \
 		-f Dockerfile .
 	$(DOCKER) rm -f mantlemint-release || true
-	$(DOCKER) create -ti --name mantlemint-release mantlemint:local-amd64
+	$(DOCKER) create --platform linux/amd64 -ti --name mantlemint-release mantlemint:local-amd64
 	$(DOCKER) cp mantlemint-release:/usr/local/bin/mantlemint $(BUILDDIR)/release/mantlemint
 	tar -czvf $(BUILDDIR)/release/mantlemint_$(VERSION)_Linux_x86_64.tar.gz -C $(BUILDDIR)/release/ mantlemint
 	rm $(BUILDDIR)/release/mantlemint
@@ -79,6 +82,7 @@ build-release-arm64: go.sum
 	$(DOCKER) buildx create --name mantlemint-builder || true
 	$(DOCKER) buildx use mantlemint-builder
 	$(DOCKER) buildx build \
+		--platform linux/arm64 \
 		--build-arg GO_VERSION=$(GO_VERSION) \
 		--build-arg GIT_VERSION=$(VERSION) \
 		--build-arg GIT_COMMIT=$(COMMIT) \
@@ -90,7 +94,7 @@ build-release-arm64: go.sum
 		--load \
 		-f Dockerfile .
 	$(DOCKER) rm -f mantlemint-release || true
-	$(DOCKER) create -ti --name mantlemint-release mantlemint:local-arm64
+	$(DOCKER) create --platform linux/arm64 -ti --name mantlemint-release mantlemint:local-arm64
 	$(DOCKER) cp mantlemint-release:/usr/local/bin/mantlemint $(BUILDDIR)/release/mantlemint
 	tar -czvf $(BUILDDIR)/release/mantlemint_$(VERSION)_Linux_arm64.tar.gz -C $(BUILDDIR)/release/ mantlemint
 	rm $(BUILDDIR)/release/mantlemint

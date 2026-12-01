@@ -8,7 +8,7 @@
 # forks) pass GOPRIVATE and build with `--ssh default`; see `make build-release`.
 
 ARG source=./
-ARG GO_VERSION="1.24.7"
+ARG GO_VERSION="1.24.13"
 ARG BUILDPLATFORM=linux/amd64
 
 # Get Go installation from the official image
